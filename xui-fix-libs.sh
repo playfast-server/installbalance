@@ -1,0 +1,202 @@
+#!/bin/bash
+# xui-fix-libs.sh — Torna o PHP 7.4 embutido do XUI.one compatível com Ubuntu novos (24.10+/26.04).
+#
+# Problema: o PHP do XUI (/home/xui/bin/php) foi compilado contra libxml2.so.2 (2.9.x) e
+# libssl.so.1.1, que não existem mais nos Ubuntu recentes (só libxml2.so.16 / libssl3).
+#
+# Solução: extrai libxml2 2.9.14 + libicu74 (Ubuntu 24.04) para /opt/xui-libs (sonames
+# exclusivos, não substituem nada do sistema), registra no ldconfig, instala libssl1.1
+# (Ubuntu 20.04) se faltar, instala as demais libs via apt, remove Apache2/PHP do sistema
+# (puxados pelo instalador via php-ssh2; o Apache toma a porta 80), aplica o patch de
+# Redis em includes/streaming.php (pipeline + multi) e reinicia o XUI.
+#
+# Uso:  sudo bash xui-fix-libs.sh [--fix-service] [--no-restart] [--no-redis-patch]
+#   --fix-service     corrige também o erro de sintaxe na linha 6 de /home/xui/service
+#                     ("[ $USER != root ]]") e remove a chave inválida ExecRestart da unit systemd
+#   --no-restart      não reinicia o serviço xuione no final
+#   --no-redis-patch  não altera /home/xui/includes/streaming.php
+#
+# Idempotente: pode ser rodado várias vezes.
+
+set -euo pipefail
+
+LIBDIR=/opt/xui-libs
+XUI=/home/xui
+PHP_BIN=$XUI/bin/php/bin/php
+FPM_BIN=$XUI/bin/php/sbin/php-fpm
+MIRROR=http://security.ubuntu.com/ubuntu/pool/main
+ARCHIVE=http://archive.ubuntu.com/ubuntu/pool/main
+
+# Versões conhecidas que funcionam (fallback se não conseguir ler o índice do repositório)
+FALLBACK_LIBXML2=libxml2_2.9.14+dfsg-1.3ubuntu3.10_amd64.deb
+FALLBACK_ICU=libicu74_74.2-1ubuntu3.1_amd64.deb
+FALLBACK_SSL=libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
+
+FIX_SERVICE=0; RESTART=1; REDIS_PATCH=1
+for a in "$@"; do
+  case $a in
+    --fix-service)    FIX_SERVICE=1 ;;
+    --no-restart)     RESTART=0 ;;
+    --no-redis-patch) REDIS_PATCH=0 ;;
+    -h|--help) sed -n '2,/^# Idempotente/p' "$0"; exit 0 ;;
+    *) echo "Opção desconhecida: $a"; exit 1 ;;
+  esac
+done
+
+log()  { echo -e "\e[1;32m[+]\e[0m $*"; }
+warn() { echo -e "\e[1;33m[!]\e[0m $*"; }
+die()  { echo -e "\e[1;31m[x]\e[0m $*"; exit 1; }
+
+[ "$(id -u)" -eq 0 ] || die "Rode como root."
+[ "$(dpkg --print-architecture)" = amd64 ] || die "Somente amd64 é suportado."
+[ -x "$PHP_BIN" ] || die "PHP do XUI não encontrado em $PHP_BIN (o XUI está instalado?)."
+
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+
+# Retorna o .deb mais recente que casa com o regex no diretório do pool (ou o fallback)
+latest_deb() { # $1=subdir do pool  $2=regex  $3=fallback
+  local f best="" bestv="" v
+  for f in $(curl -fsS --max-time 20 "$MIRROR/$1/" 2>/dev/null | grep -oE "href=\"$2\"" \
+             | sed 's/href="//;s/"$//' | sort -u); do
+    v=${f#*_}; v=${v%_*}; v=${v//%2B/+}   # nome_VERSAO_arch.deb -> VERSAO
+    if [ -z "$best" ] || dpkg --compare-versions "$v" gt "$bestv"; then best=$f; bestv=$v; fi
+  done
+  echo "${best:-$3}"
+}
+
+fetch_deb() { # $1=subdir  $2=arquivo
+  curl -fsS --max-time 120 -o "$TMP/$2" "$MIRROR/$1/$2" \
+    || curl -fsS --max-time 120 -o "$TMP/$2" "$ARCHIVE/$1/$2" \
+    || die "Falha ao baixar $2"
+}
+
+# 1) Dependências comuns disponíveis no apt
+log "Instalando dependências do apt (curl, libcurl, libpng, libjpeg, freetype, libxslt)..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq || warn "apt-get update falhou, continuando."
+for p in curl libcurl4t64:libcurl4 libpng16-16t64:libpng16-16 libjpeg-turbo8 libfreetype6 libxslt1.1 zlib1g liblzma5; do
+  ok=0
+  for alt in ${p//:/ }; do
+    apt-get install -y -qq "$alt" >/dev/null 2>&1 && { ok=1; break; }
+  done
+  [ $ok = 1 ] || warn "Não consegui instalar $p (pode já existir com outro nome)."
+done
+
+# 2) libxml2.so.2 + libicu74 em diretório isolado
+if [ -e "$LIBDIR/libxml2.so.2" ] && [ -e "$LIBDIR/libicuuc.so.74" ]; then
+  log "libxml2.so.2 e libicu74 já presentes em $LIBDIR."
+else
+  XML_DEB=$(latest_deb libx/libxml2 'libxml2_2\.9\.14\+dfsg-1\.3ubuntu3[^"]*_amd64\.deb' "$FALLBACK_LIBXML2")
+  ICU_DEB=$(latest_deb i/icu 'libicu74_74\.2-1ubuntu3[^"]*_amd64\.deb' "$FALLBACK_ICU")
+  log "Baixando $XML_DEB e $ICU_DEB..."
+  fetch_deb libx/libxml2 "$XML_DEB"
+  fetch_deb i/icu "$ICU_DEB"
+  mkdir -p "$TMP/x" "$LIBDIR"
+  dpkg-deb -x "$TMP/$XML_DEB" "$TMP/x"
+  dpkg-deb -x "$TMP/$ICU_DEB" "$TMP/x"
+  cp -a "$TMP"/x/usr/lib/x86_64-linux-gnu/libxml2.so.2* "$TMP"/x/usr/lib/x86_64-linux-gnu/libicu*.so.74* "$LIBDIR/"
+  log "Bibliotecas copiadas para $LIBDIR."
+fi
+echo "$LIBDIR" > /etc/ld.so.conf.d/xui-libs.conf
+
+# 3) libssl1.1 (OpenSSL 1.1, do Ubuntu 20.04)
+ldconfig
+if ldconfig -p | grep -q 'libssl.so.1.1 '; then
+  log "libssl.so.1.1 já presente."
+else
+  SSL_DEB=$(latest_deb o/openssl 'libssl1\.1_1\.1\.1f-1ubuntu2[^"]*_amd64\.deb' "$FALLBACK_SSL")
+  log "Instalando $SSL_DEB..."
+  fetch_deb o/openssl "$SSL_DEB"
+  dpkg -i "$TMP/$SSL_DEB" >/dev/null || die "Falha ao instalar libssl1.1"
+fi
+
+ldconfig
+
+# 4) Verificação
+missing=0
+for b in "$PHP_BIN" "$FPM_BIN" "$XUI"/bin/nginx/sbin/nginx "$XUI"/bin/nginx_rtmp/sbin/nginx_rtmp \
+         "$XUI"/bin/php/lib/php/extensions/*/*.so; do
+  [ -f "$b" ] || continue
+  nf=$(ldd "$b" 2>/dev/null | grep 'not found' || true)
+  [ -n "$nf" ] && { warn "Faltando em $b:"; echo "$nf"; missing=1; }
+done
+[ $missing = 0 ] || die "Ainda há bibliotecas faltando (veja acima)."
+
+"$PHP_BIN" -v | head -1 || die "PHP do XUI ainda não executa."
+( cd "$TMP" && "$PHP_BIN" -r '$d=new DOMDocument; $d->loadXML("<a>ok</a>"); exit($d->documentElement->nodeValue==="ok"?0:1);' ) \
+  || die "Teste de XML no PHP falhou."
+log "PHP do XUI OK."
+
+# 5) Remove Apache2 e PHP do sistema que o instalador do XUI puxa via "php-ssh2".
+#    O Apache ocupa a porta 80 e impede o nginx do XUI de subir (painel/lives param).
+#    O XUI usa só o próprio PHP (/home/xui/bin/php), não o do sistema.
+pkgs=$(dpkg-query -W -f='${Package} ${Status}\n' 2>/dev/null \
+       | awk '$NF=="installed" && $1 ~ /^(apache2|libapache2-mod-php|php)/ {print $1}' | tr '\n' ' ')
+if [ -n "$pkgs" ]; then
+  log "Removendo Apache/PHP do sistema: $pkgs"
+  systemctl stop apache2 2>/dev/null || true
+  apt-get purge -y -qq $pkgs >/dev/null 2>&1 || warn "Falha ao remover alguns pacotes: $pkgs"
+  apt-get autoremove -y -qq >/dev/null 2>&1 || true
+fi
+
+# 6) Patch de Redis no streaming.php: cada bloco MULTI/EXEC passa a ir num pipeline,
+#    ou seja, um único envio ao Redis do servidor principal em vez de um por comando.
+#    multi()  -> multi(Redis::PIPELINE)->multi()     exec() -> exec()->exec()
+#    O PHP-FPM recarrega o arquivo sozinho em até ~20s (não precisa reiniciar).
+SP=$XUI/includes/streaming.php
+if [ $REDIS_PATCH = 1 ] && [ -f "$SP" ]; then
+  if grep -q 'multi(Redis::PIPELINE)->multi()' "$SP"; then
+    log "Patch de Redis já aplicado em $SP."
+  else
+    n_multi=$(grep -o 'self::\$redis->multi()' "$SP" | wc -l)
+    n_exec=$(grep -o -- '->exec()' "$SP" | wc -l)
+    if [ "$n_multi" -eq 0 ] || [ "$n_multi" -ne "$n_exec" ]; then
+      warn "streaming.php diferente do esperado (multi=$n_multi, exec=$n_exec). Patch de Redis NÃO aplicado."
+    else
+      BK=/root/streaming.php.antes-do-bloco
+      [ -e "$BK" ] && BK=$BK.$(date +%s)
+      cp -p "$SP" "$BK"
+      chmod u+w "$SP"
+      sed -i 's/self::\$redis->multi()/self::$redis->multi(Redis::PIPELINE)->multi()/g; s/->exec()/->exec()->exec()/g' "$SP"
+      chown xui:xui "$SP"; chmod 550 "$SP"
+      if "$PHP_BIN" -n -l "$SP" >/dev/null 2>&1; then
+        log "Patch de Redis aplicado em $SP ($n_multi blocos). Backup: $BK"
+      else
+        cp -p "$BK" "$SP"
+        warn "Erro de sintaxe após o patch — streaming.php restaurado do backup."
+      fi
+    fi
+  fi
+fi
+
+# 7) Correções opcionais do serviço
+if [ $FIX_SERVICE = 1 ]; then
+  if grep -q '!= "root" \]\]' "$XUI/service" 2>/dev/null; then
+    cp -a "$XUI/service" "$XUI/service.bak.$(date +%s)"
+    sed -i 's/!= "root" \]\]/!= "root" ]/' "$XUI/service"
+    log "Corrigida a linha 6 de $XUI/service (backup criado)."
+  fi
+  UNIT=/etc/systemd/system/xuione.service
+  if [ -f "$UNIT" ] && grep -q '^ExecRestart=' "$UNIT"; then
+    if [ -L "$UNIT" ]; then UNIT=$(readlink -f "$UNIT"); fi
+    cp -a "$UNIT" "$UNIT.bak.$(date +%s)"
+    sed -i '/^ExecRestart=/d' "$UNIT"
+    systemctl daemon-reload
+    log "Removida a chave ExecRestart de $UNIT (backup criado)."
+  fi
+fi
+
+# 8) Reinício
+if [ $RESTART = 1 ] && systemctl list-unit-files xuione.service >/dev/null 2>&1; then
+  log "Reiniciando xuione..."
+  systemctl restart xuione
+  for i in $(seq 1 20); do pgrep -u xui -f 'php-fpm: master' >/dev/null && break; sleep 1; done
+  if pgrep -u xui -f 'php-fpm: master' >/dev/null; then
+    log "XUI ativo: $(systemctl is-active xuione), php-fpm rodando."
+  else
+    warn "php-fpm não subiu. Veja: journalctl -u xuione -n 50 --no-pager"
+    exit 1
+  fi
+fi
+
+log "Concluído."
