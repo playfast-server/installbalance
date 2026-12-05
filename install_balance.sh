@@ -30,12 +30,14 @@ PURGE=(
   byobu pastebinit ssh-import-id xauth xdg-user-dirs zerofree multipath-tools
 )
 
-# Continua instalado mesmo com autoremove. Sem isto o servidor não volta.
+# Continua instalado mesmo com autoremove. Sem a base o servidor não volta.
+# rsyslog é Recommend do ubuntu-server: sem a marca manual o autoremove leva o syslog.
 KEEP_BOOT=(
   sudo openssh-server systemd systemd-sysv
   grub-pc grub-efi-amd64 grub-efi-amd64-signed shim-signed
   grub-common grub2-common
   initramfs-tools linux-firmware
+  rsyslog
 )
 
 # Seguram itens do PURGE (Depends). Saem na mesma transação. As outras
@@ -272,6 +274,9 @@ keep_for_reboot() {
   local p rel
   local -a mark=()
   rel=$(uname -r)
+  if ! pkg_installed rsyslog; then
+    apt-get install -y rsyslog
+  fi
   for p in "${KEEP_BOOT[@]}" \
     "linux-image-${rel}" "linux-modules-${rel}" \
     "linux-modules-extra-${rel}" "linux-headers-${rel}"; do
