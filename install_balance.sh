@@ -30,6 +30,28 @@ PURGE=(
   byobu pastebinit ssh-import-id xauth xdg-user-dirs zerofree multipath-tools
 )
 
+# Continua instalado mesmo com autoremove. Sem isto o servidor não volta.
+KEEP_BOOT=(
+  sudo openssh-server systemd systemd-sysv
+  grub-pc grub-efi-amd64 grub-efi-amd64-signed shim-signed
+  grub-common grub2-common
+  initramfs-tools linux-firmware
+)
+
+# Seguram itens do PURGE (Depends). Saem na mesma transação. As outras
+# dependências são marcadas manuais antes, senão o autoremove leva a base
+# (openssh, sudo, etc.) junto com o metapacote.
+HOLDERS=(
+  ubuntu-minimal
+  ubuntu-server
+  ubuntu-server-minimal
+  software-properties-common
+  update-manager-core
+)
+
+# Depends/Recommends de shim-signed. Remover o shim apaga o EFI em /boot/efi.
+BOOT_PINNED=(sbsigntool secureboot-db)
+
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'Erro: %s\n' "$*" >&2; exit 1; }
 
@@ -45,7 +67,7 @@ Este script vai:
   - fixar o fuso em America/Sao_Paulo e o DNS em 8.8.8.8
   - desligar swap e a espera de rede no boot
   - remover UFW, iptables e iptables-persistent
-  - instalar o kernel XanMod e apagar os outros kernels
+  - instalar o kernel XanMod e apagar os outros kernels, menos o que está rodando agora
   - remover os pacotes de som, wi-fi, snap, fwupd e afins
   - bloquear resposta a ping (ICMP echo)
   - liberar algoritmos SSH antigos para o XUI
@@ -213,11 +235,14 @@ install_xanmod() {
 }
 
 remove_old_kernels() {
-  local k
+  local k rel
   local -a remove=()
+  rel=$(uname -r)
   while IFS= read -r k; do
     [[ -n $k ]] || continue
     [[ $k == *xanmod* ]] && continue
+    # O kernel deste boot fica. Se o XanMod não subir, o GRUB ainda tem este.
+    [[ $k == *"$rel"* ]] && continue
     remove+=("$k")
   done < <(dpkg-query -W -f='${Package}\n' \
     'linux-image-*' 'linux-headers-*' \
@@ -227,21 +252,127 @@ remove_old_kernels() {
     2>/dev/null || true)
 
   if [[ ${#remove[@]} -eq 0 ]]; then
-    log "Nenhum kernel antigo para remover."
+    log "Nenhum kernel antigo para remover. O kernel em uso (${rel}) fica."
     return 0
   fi
   log "Removendo kernels que não são XanMod: ${remove[*]}"
+  log "Kernel em uso fica instalado: ${rel}"
   apt-get remove --purge -y "${remove[@]}"
 }
 
-purge_extra() {
-  local p
-  local -a present=()
-  for p in "${PURGE[@]}"; do
-    if dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null | grep -qx installed; then
-      present+=("$p")
-    fi
+multipath_in_use() {
+  systemctl is-active --quiet multipathd 2>/dev/null && return 0
+  compgen -G '/dev/mapper/mpath*' >/dev/null && return 0
+  grep -q multipath /proc/cmdline 2>/dev/null && return 0
+  grep -qsE 'multipath|/dev/mapper/mpath' /etc/fstab 2>/dev/null && return 0
+  return 1
+}
+
+keep_for_reboot() {
+  local p rel
+  local -a mark=()
+  rel=$(uname -r)
+  for p in "${KEEP_BOOT[@]}" \
+    "linux-image-${rel}" "linux-modules-${rel}" \
+    "linux-modules-extra-${rel}" "linux-headers-${rel}"; do
+    pkg_installed "$p" || continue
+    mark+=("$p")
   done
+  [[ ${#mark[@]} -eq 0 ]] && return 0
+  apt-mark manual "${mark[@]}" >/dev/null
+}
+
+# Menu visível por 5s. Sem tecla, entra no primeiro item (XanMod).
+show_grub_menu() {
+  local f=/etc/default/grub
+  [[ -f $f ]] || return 0
+  grep -q '^GRUB_TIMEOUT_STYLE=menu$' "$f" && grep -q '^GRUB_TIMEOUT=5$' "$f" && return 0
+  cp -a "$f" "${f}.bak.$(date +%Y%m%d%H%M%S)"
+  if grep -q '^GRUB_TIMEOUT_STYLE=' "$f"; then
+    sed -i 's/^GRUB_TIMEOUT_STYLE=.*/GRUB_TIMEOUT_STYLE=menu/' "$f"
+  else
+    printf '\nGRUB_TIMEOUT_STYLE=menu\n' >> "$f"
+  fi
+  if grep -q '^GRUB_TIMEOUT=' "$f"; then
+    sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=5/' "$f"
+  else
+    printf '\nGRUB_TIMEOUT=5\n' >> "$f"
+  fi
+  if grep -q '^GRUB_HIDDEN_TIMEOUT=' "$f"; then
+    sed -i 's/^GRUB_HIDDEN_TIMEOUT=.*/GRUB_HIDDEN_TIMEOUT=5/' "$f"
+  fi
+}
+
+pkg_installed() {
+  dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null | grep -qx installed
+}
+
+in_purge() {
+  local p
+  for p in "${PURGE[@]}"; do
+    [[ $p == "$1" ]] && return 0
+  done
+  return 1
+}
+
+is_holder() {
+  local h
+  for h in "${HOLDERS[@]}"; do
+    [[ $h == "$1" ]] && return 0
+  done
+  return 1
+}
+
+# Marca Depends/PreDepends do metapacote como manuais, exceto o que vai no purge.
+mark_holder_deps_manual() {
+  local holder=$1 dep
+  local -a mark=()
+  pkg_installed "$holder" || return 0
+  while IFS= read -r dep; do
+    [[ -n $dep && $dep != \<* ]] || continue
+    dep=${dep%:any}
+    in_purge "$dep" && continue
+    is_holder "$dep" && continue
+    pkg_installed "$dep" || continue
+    mark+=("$dep")
+  done < <(apt-cache depends --important "$holder" 2>/dev/null \
+    | awk '/^ *[|]?Depends:|^ *[|]?PreDepends:/ {print $2}')
+  [[ ${#mark[@]} -eq 0 ]] && return 0
+  apt-mark manual "${mark[@]}" >/dev/null
+}
+
+purge_extra() {
+  local p b
+  local -a present=()
+  local shim_held=0
+  if pkg_installed shim-signed || pkg_installed grub-efi-amd64-signed; then
+    shim_held=1
+  fi
+  for p in "${PURGE[@]}"; do
+    if [[ $shim_held -eq 1 ]]; then
+      for b in "${BOOT_PINNED[@]}"; do
+        if [[ $p == "$b" ]]; then
+          pkg_installed "$p" && apt-mark manual "$p" >/dev/null || true
+          continue 2
+        fi
+      done
+    fi
+    if [[ $p == multipath-tools ]] && multipath_in_use && pkg_installed "$p"; then
+      apt-mark manual "$p" >/dev/null || true
+      log "multipath-tools fica: o disco está em multipath. Remover impede o boot."
+      continue
+    fi
+    pkg_installed "$p" || continue
+    present+=("$p")
+  done
+  for p in "${HOLDERS[@]}"; do
+    pkg_installed "$p" || continue
+    mark_holder_deps_manual "$p"
+    present+=("$p")
+  done
+  if [[ $shim_held -eq 1 ]] && { pkg_installed sbsigntool || pkg_installed secureboot-db; }; then
+    log "sbsigntool e secureboot-db ficam: shim-signed depende deles. Apagar o shim tira o boot EFI."
+  fi
   if [[ ${#present[@]} -eq 0 ]]; then
     log "Nenhum pacote extra instalado para remover."
     return 0
@@ -350,9 +481,11 @@ main() {
   remove_old_kernels
   log "Pacotes extras"
   purge_extra
+  keep_for_reboot
   apt-get autoremove --purge -y
   apt-get autoclean -y
   install_microcode
+  show_grub_menu
   update_grub
   log "Bloqueio de ping"
   block_ping
@@ -368,6 +501,11 @@ main() {
 
 Instalação concluída. Reinicie para entrar no XanMod:
   sudo reboot
+
+O GRUB mostra o menu por 5 segundos e, sem tecla, entra no XanMod.
+O kernel deste boot continua instalado: $(uname -r)
+Se o XanMod não subir, no console do provedor escolha esse kernel em
+"Advanced options". Shim EFI, OpenSSH, sudo e GRUB não são removidos.
 
 Depois do boot, confira:
   uname -r
