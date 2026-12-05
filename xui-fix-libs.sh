@@ -12,9 +12,13 @@
 #
 # Uso:  sudo ./xui-fix-libs.sh            (faz TUDO por padrão, inclusive reiniciar)
 #       sudo ./xui-fix-libs.sh [--no-fix-service] [--no-restart] [--no-redis-patch]
-#   (padrão)          corrige o erro de sintaxe na linha 6 de /home/xui/service
-#                     ("[ $USER != root ]]"), remove a chave inválida ExecRestart da unit
-#                     systemd e tira a permissão de execução da unit
+#   (padrão)          corrige os "[ ... ]]" de /home/xui/service, comenta a linha que
+#                     inicia o nginx_rtmp, remove a chave inválida ExecRestart da unit
+#                     systemd e tira a permissão de execução da unit. No final faz
+#                     daemon-reload + stop + start do xuione.
+#   --keep-rtmp       não comenta a linha do nginx_rtmp
+#   --no-cpu-affinity não adiciona "worker_cpu_affinity auto;" no nginx.conf do XUI
+#                     (por padrão adiciona, testa com nginx -t e restaura se falhar)
 #   --no-fix-service  não mexe em /home/xui/service nem na unit systemd
 #   --no-restart      não reinicia o serviço xuione no final
 #   --no-redis-patch  não altera /home/xui/includes/streaming.php
@@ -35,9 +39,11 @@ FALLBACK_LIBXML2=libxml2_2.9.14+dfsg-1.3ubuntu3.10_amd64.deb
 FALLBACK_ICU=libicu74_74.2-1ubuntu3.2_amd64.deb
 FALLBACK_SSL=libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
 
-FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1
+FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1; DISABLE_RTMP=1; CPU_AFFINITY=1
 for a in "$@"; do
   case $a in
+    --no-cpu-affinity) CPU_AFFINITY=0 ;;
+    --keep-rtmp)      DISABLE_RTMP=0 ;;
     --fix-service)    FIX_SERVICE=1 ;;   # mantido por compatibilidade (já é o padrão)
     --no-fix-service) FIX_SERVICE=0 ;;
     --no-restart)     RESTART=0 ;;
@@ -175,11 +181,21 @@ fi
 
 # 7) Correções opcionais do serviço
 if [ $FIX_SERVICE = 1 ]; then
-  if grep -q '!= "root" \]\]' "$XUI/service" 2>/dev/null; then
-    cp -a "$XUI/service" "$XUI/service.bak.$(date +%s)"
-    sed -i 's/!= "root" \]\]/!= "root" ]/' "$XUI/service"
-    log "Corrigida a linha 6 de $XUI/service (backup criado)."
+  SVC_BK=""
+  svc_backup() { [ -n "$SVC_BK" ] || { SVC_BK="$XUI/service.bak.$(date +%s)"; cp -a "$XUI/service" "$SVC_BK"; }; }
+  # "[ ... ]]" -> "[ ... ]" (aparece na linha 6 e em reload())
+  if grep -qE '^\s*if \[ [^]]*\]\]' "$XUI/service" 2>/dev/null; then
+    svc_backup
+    sed -i -E 's/^(\s*if \[ [^]]*)\]\]/\1]/' "$XUI/service"
+    log "Corrigido '[ ... ]]' em $XUI/service (backup: $SVC_BK)."
   fi
+  # Desativa o nginx_rtmp: comenta a linha que o inicia em start()
+  if [ $DISABLE_RTMP = 1 ] && grep -qE '^\s*sudo -u xui \$SCRIPT/bin/nginx_rtmp/sbin/nginx_rtmp >/dev/null' "$XUI/service" 2>/dev/null; then
+    svc_backup
+    sed -i -E 's|^(\s*)(sudo -u xui \$SCRIPT/bin/nginx_rtmp/sbin/nginx_rtmp >/dev/null.*)$|\1#\2|' "$XUI/service"
+    log "nginx_rtmp desativado em $XUI/service (linha comentada, backup: $SVC_BK)."
+  fi
+  sh -n "$XUI/service" || { [ -n "$SVC_BK" ] && cp -a "$SVC_BK" "$XUI/service"; die "$XUI/service ficou com erro de sintaxe — restaurado do backup."; }
   UNIT=/etc/systemd/system/xuione.service
   if [ -f "$UNIT" ] && grep -q '^ExecRestart=' "$UNIT"; then
     if [ -L "$UNIT" ]; then UNIT=$(readlink -f "$UNIT"); fi
@@ -195,10 +211,43 @@ if [ $FIX_SERVICE = 1 ]; then
   fi
 fi
 
+# 7b) nginx: worker_cpu_affinity auto (fixa cada worker num núcleo da CPU)
+#     Obs.: o nginx do XUI dá segfault se rodado como root — sempre usar "sudo -u xui".
+NGX=$XUI/bin/nginx/sbin/nginx
+NGX_CONF=$XUI/bin/nginx/conf/nginx.conf
+if [ $CPU_AFFINITY = 1 ] && [ -f "$NGX_CONF" ]; then
+  if grep -qE '^\s*worker_cpu_affinity\s' "$NGX_CONF"; then
+    log "worker_cpu_affinity já presente em $NGX_CONF."
+  elif ! grep -qE '^\s*worker_processes\s' "$NGX_CONF"; then
+    warn "worker_processes não encontrado em $NGX_CONF — worker_cpu_affinity NÃO adicionado."
+  else
+    NGX_BK="$NGX_CONF.bak.$(date +%s)"
+    cp -a "$NGX_CONF" "$NGX_BK"
+    mode=$(stat -c %a "$NGX_CONF")
+    chmod u+w "$NGX_CONF"
+    sed -i -E '0,/^\s*worker_processes\s.*$/s//&\nworker_cpu_affinity auto;/' "$NGX_CONF"
+    chmod "$mode" "$NGX_CONF"; chown xui:xui "$NGX_CONF"
+    if sudo -u xui "$NGX" -t -c "$NGX_CONF" >/dev/null 2>&1; then
+      log "worker_cpu_affinity auto adicionado em $NGX_CONF (nginx -t OK, backup: $NGX_BK)."
+      # Se não for reiniciar o XUI, recarrega o nginx agora
+      if [ $RESTART = 0 ] && pgrep -u xui -f 'nginx: master' >/dev/null; then
+        sudo -u xui "$NGX" -s reload && log "nginx recarregado."
+      fi
+    else
+      cp -a "$NGX_BK" "$NGX_CONF"
+      warn "nginx -t falhou com worker_cpu_affinity — $NGX_CONF restaurado do backup:"
+      sudo -u xui "$NGX" -t -c "$NGX_CONF" 2>&1 | tail -3 || true
+    fi
+  fi
+fi
+
 # 8) Reinício
 if [ $RESTART = 1 ] && systemctl list-unit-files xuione.service >/dev/null 2>&1; then
-  log "Reiniciando xuione..."
-  systemctl restart xuione
+  log "Reiniciando xuione (daemon-reload + stop + start)..."
+  systemctl daemon-reload
+  systemctl stop xuione || true
+  sleep 2
+  systemctl start xuione
   for i in $(seq 1 20); do pgrep -u xui -f 'php-fpm: master' >/dev/null && break; sleep 1; done
   if pgrep -u xui -f 'php-fpm: master' >/dev/null; then
     log "XUI ativo: $(systemctl is-active xuione), php-fpm rodando."
