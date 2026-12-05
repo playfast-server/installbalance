@@ -8,11 +8,14 @@
 # exclusivos, não substituem nada do sistema), registra no ldconfig, instala libssl1.1
 # (Ubuntu 20.04) se faltar, instala as demais libs via apt, remove Apache2/PHP do sistema
 # (puxados pelo instalador via php-ssh2; o Apache toma a porta 80), aplica o patch de
-# Redis em includes/streaming.php (pipeline + multi) e reinicia o XUI.
+# Redis em includes/streaming.php (pipeline + multi), corrige o service e reinicia o XUI.
 #
-# Uso:  sudo bash xui-fix-libs.sh [--fix-service] [--no-restart] [--no-redis-patch]
-#   --fix-service     corrige também o erro de sintaxe na linha 6 de /home/xui/service
-#                     ("[ $USER != root ]]") e remove a chave inválida ExecRestart da unit systemd
+# Uso:  sudo ./xui-fix-libs.sh            (faz TUDO por padrão, inclusive reiniciar)
+#       sudo ./xui-fix-libs.sh [--no-fix-service] [--no-restart] [--no-redis-patch]
+#   (padrão)          corrige o erro de sintaxe na linha 6 de /home/xui/service
+#                     ("[ $USER != root ]]"), remove a chave inválida ExecRestart da unit
+#                     systemd e tira a permissão de execução da unit
+#   --no-fix-service  não mexe em /home/xui/service nem na unit systemd
 #   --no-restart      não reinicia o serviço xuione no final
 #   --no-redis-patch  não altera /home/xui/includes/streaming.php
 #
@@ -29,13 +32,14 @@ ARCHIVE=http://archive.ubuntu.com/ubuntu/pool/main
 
 # Versões conhecidas que funcionam (fallback se não conseguir ler o índice do repositório)
 FALLBACK_LIBXML2=libxml2_2.9.14+dfsg-1.3ubuntu3.10_amd64.deb
-FALLBACK_ICU=libicu74_74.2-1ubuntu3.1_amd64.deb
+FALLBACK_ICU=libicu74_74.2-1ubuntu3.2_amd64.deb
 FALLBACK_SSL=libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
 
-FIX_SERVICE=0; RESTART=1; REDIS_PATCH=1
+FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1
 for a in "$@"; do
   case $a in
-    --fix-service)    FIX_SERVICE=1 ;;
+    --fix-service)    FIX_SERVICE=1 ;;   # mantido por compatibilidade (já é o padrão)
+    --no-fix-service) FIX_SERVICE=0 ;;
     --no-restart)     RESTART=0 ;;
     --no-redis-patch) REDIS_PATCH=0 ;;
     -h|--help) sed -n '2,/^# Idempotente/p' "$0"; exit 0 ;;
@@ -183,6 +187,11 @@ if [ $FIX_SERVICE = 1 ]; then
     sed -i '/^ExecRestart=/d' "$UNIT"
     systemctl daemon-reload
     log "Removida a chave ExecRestart de $UNIT (backup criado)."
+  fi
+  if [ -f "$UNIT" ] && [ -x "$(readlink -f "$UNIT")" ]; then
+    chmod 644 "$(readlink -f "$UNIT")"
+    systemctl daemon-reload
+    log "Removida a permissão de execução de $UNIT (agora 644)."
   fi
 fi
 
