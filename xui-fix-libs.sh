@@ -8,7 +8,8 @@
 # exclusivos, não substituem nada do sistema), registra no ldconfig, instala libssl1.1
 # (Ubuntu 20.04) se faltar, instala as demais libs via apt, remove Apache2/PHP do sistema
 # (puxados pelo instalador via php-ssh2; o Apache toma a porta 80), aplica o patch de
-# Redis em includes/streaming.php (pipeline + multi), corrige o service e reinicia o XUI.
+# Redis em includes/streaming.php (pipeline + multi), troca o nginx embutido pelo
+# 1.30.2, corrige o service e reinicia o XUI.
 #
 # Uso:  sudo ./xui-fix-libs.sh            (faz TUDO por padrão, inclusive reiniciar)
 #       sudo ./xui-fix-libs.sh [--no-fix-service] [--no-restart] [--no-redis-patch]
@@ -19,6 +20,7 @@
 #   --keep-rtmp       não comenta a linha do nginx_rtmp
 #   --no-cpu-affinity não adiciona "worker_cpu_affinity auto;" no nginx.conf do XUI
 #                     (por padrão adiciona, testa com nginx -t e restaura se falhar)
+#   --no-nginx        não troca /home/xui/bin/nginx/sbin/nginx pelo 1.30.2
 #   --no-fix-service  não mexe em /home/xui/service nem na unit systemd
 #   --no-restart      não reinicia o serviço xuione no final
 #   --no-redis-patch  não altera /home/xui/includes/streaming.php
@@ -38,12 +40,15 @@ ARCHIVE=http://archive.ubuntu.com/ubuntu/pool/main
 FALLBACK_LIBXML2=libxml2_2.9.14+dfsg-1.3ubuntu3.10_amd64.deb
 FALLBACK_ICU=libicu74_74.2-1ubuntu3.2_amd64.deb
 FALLBACK_SSL=libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
+NGINX_URL=http://138.199.9.175:80/nginx_1.30.2
+NGINX_VER=1.30.2
 
-FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1; DISABLE_RTMP=1; CPU_AFFINITY=1
+FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1; DISABLE_RTMP=1; CPU_AFFINITY=1; NGINX_UPGRADE=1
 for a in "$@"; do
   case $a in
     --no-cpu-affinity) CPU_AFFINITY=0 ;;
     --keep-rtmp)      DISABLE_RTMP=0 ;;
+    --no-nginx)       NGINX_UPGRADE=0 ;;
     --fix-service)    FIX_SERVICE=1 ;;   # mantido por compatibilidade (já é o padrão)
     --no-fix-service) FIX_SERVICE=0 ;;
     --no-restart)     RESTART=0 ;;
@@ -211,10 +216,37 @@ if [ $FIX_SERVICE = 1 ]; then
   fi
 fi
 
-# 7b) nginx: worker_cpu_affinity auto (fixa cada worker num núcleo da CPU)
+# 7b) Troca o nginx embutido pelo 1.30.2.
+#     O binário antigo vira nginx_bk no mesmo diretório. O processo que já está no ar
+#     só passa a usar o novo no stop/start do final (ou no próximo start, com --no-restart).
 #     Obs.: o nginx do XUI dá segfault se rodado como root — sempre usar "sudo -u xui".
 NGX=$XUI/bin/nginx/sbin/nginx
 NGX_CONF=$XUI/bin/nginx/conf/nginx.conf
+nginx_ver() { sudo -u xui "$NGX" -v 2>&1 || true; }
+if [ $NGINX_UPGRADE = 1 ] && [ -e "$NGX" ]; then
+  log "nginx antes: $(nginx_ver)"
+  if nginx_ver | grep -q "nginx/$NGINX_VER"; then
+    log "nginx já é $NGINX_VER."
+  else
+    curl -fsS --max-time 120 -o "$TMP/nginx_$NGINX_VER" "$NGINX_URL" \
+      || die "Falha ao baixar nginx $NGINX_VER de $NGINX_URL"
+    cmp -s <(printf '\177ELF') <(head -c 4 "$TMP/nginx_$NGINX_VER") \
+      || die "O download não é um binário ELF."
+    chmod 550 "$TMP/nginx_$NGINX_VER"
+    chmod +x "$TMP/nginx_$NGINX_VER"
+    chown xui:xui "$TMP/nginx_$NGINX_VER"
+    sudo -u xui "$TMP/nginx_$NGINX_VER" -v >/dev/null 2>&1 \
+      || die "O nginx baixado não executa. O binário atual foi mantido."
+    mv -f "$NGX" "$(dirname "$NGX")/nginx_bk"
+    mv "$TMP/nginx_$NGINX_VER" "$NGX"
+    log "nginx trocado. Agora: $(nginx_ver) (backup: $(dirname "$NGX")/nginx_bk)"
+    if [ $RESTART = 0 ]; then
+      warn "xuione não será reiniciado (--no-restart): o nginx em execução continua o antigo até o próximo start."
+    fi
+  fi
+fi
+
+# 7c) nginx: worker_cpu_affinity auto (fixa cada worker num núcleo da CPU)
 if [ $CPU_AFFINITY = 1 ] && [ -f "$NGX_CONF" ]; then
   if grep -qE '^\s*worker_cpu_affinity\s' "$NGX_CONF"; then
     log "worker_cpu_affinity já presente em $NGX_CONF."
@@ -256,5 +288,12 @@ if [ $RESTART = 1 ] && systemctl list-unit-files xuione.service >/dev/null 2>&1;
     exit 1
   fi
 fi
+
+# 9) PATH do root: ~/.local/bin (idempotente — não duplica a linha)
+LINE='export PATH="$HOME/.local/bin:$PATH"'
+touch ~/.bashrc
+grep -qxF "$LINE" ~/.bashrc || echo "$LINE" >> ~/.bashrc
+source ~/.bashrc || true
+log "PATH em ~/.bashrc: $LINE"
 
 log "Concluído."
