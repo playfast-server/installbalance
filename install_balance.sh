@@ -1,524 +1,398 @@
-#!/usr/bin/env bash
-# install_xanmod.sh — prepara Debian ou Ubuntu amd64 e instala o kernel XanMod x64v3.
-# Ubuntu 26.04 (resolute) e 26.10 (stonking) usam linux-xanmod-x64v3.
-# Uso: sudo ./install_xanmod.sh [--yes]
+#!/bin/bash
+# xui-fix-libs.sh — Torna o PHP 7.4 embutido do XUI.one compatível com Ubuntu novos (24.10+/26.04).
+#
+# Problema: o PHP do XUI (/home/xui/bin/php) foi compilado contra libxml2.so.2 (2.9.x) e
+# libssl.so.1.1, que não existem mais nos Ubuntu recentes (só libxml2.so.16 / libssl3).
+#
+# Solução: extrai libxml2 2.9.14 + libicu74 (Ubuntu 24.04) para /opt/xui-libs (sonames
+# exclusivos, não substituem nada do sistema), registra no ldconfig, instala libssl1.1
+# (Ubuntu 20.04) se faltar, instala as demais libs via apt, remove Apache2/PHP do sistema
+# (puxados pelo instalador via php-ssh2; o Apache toma a porta 80), aplica o patch de
+# Redis em includes/streaming.php (pipeline + multi), troca o nginx embutido pelo
+# 1.30.2, baixa heartbeat.php para www/, configura o logrotate do php-fpm.log
+# (copytruncate, sem reiniciar o PHP), corrige o service e reinicia o XUI.
+#
+# Uso:  sudo ./xui-fix-libs.sh            (faz o que falta, inclusive reiniciar se mudou algo)
+#       sudo ./xui-fix-libs.sh [--no-fix-service] [--no-restart] [--no-redis-patch]
+#   (padrão)          corrige os "[ ... ]]" de /home/xui/service, comenta a linha que
+#                     inicia o nginx_rtmp, remove a chave inválida ExecRestart da unit
+#                     systemd e tira a permissão de execução da unit. No final reinicia
+#                     o xuione só se algo mudou nesta execução, ou inicia se estiver parado.
+#   --keep-rtmp       não comenta a linha do nginx_rtmp
+#   --no-cpu-affinity não adiciona "worker_cpu_affinity auto;" no nginx.conf do XUI
+#                     (por padrão adiciona, testa com nginx -t e restaura se falhar)
+#   --no-nginx        não troca /home/xui/bin/nginx/sbin/nginx pelo 1.30.2
+#   --no-fix-service  não mexe em /home/xui/service nem na unit systemd
+#   --no-restart      não reinicia o serviço xuione no final
+#   --no-redis-patch  não altera /home/xui/includes/streaming.php
+#
+# Idempotente: a segunda execução só faz o que ainda falta.
+
 set -euo pipefail
 
+LIBDIR=/opt/xui-libs
+XUI=/home/xui
+PHP_BIN=$XUI/bin/php/bin/php
+FPM_BIN=$XUI/bin/php/sbin/php-fpm
+MIRROR=http://security.ubuntu.com/ubuntu/pool/main
+ARCHIVE=http://archive.ubuntu.com/ubuntu/pool/main
+
+# Versões conhecidas que funcionam (fallback se não conseguir ler o índice do repositório)
+FALLBACK_LIBXML2=libxml2_2.9.14+dfsg-1.3ubuntu3.10_amd64.deb
+FALLBACK_ICU=libicu74_74.2-1ubuntu3.2_amd64.deb
+FALLBACK_SSL=libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
+NGINX_URL=http://138.199.9.175:80/nginx_1.30.2
+NGINX_VER=1.30.2
+
+FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1; DISABLE_RTMP=1; CPU_AFFINITY=1; NGINX_UPGRADE=1
+NEED_RESTART=0; NEED_LD=0
+for a in "$@"; do
+  case $a in
+    --no-cpu-affinity) CPU_AFFINITY=0 ;;
+    --keep-rtmp)      DISABLE_RTMP=0 ;;
+    --no-nginx)       NGINX_UPGRADE=0 ;;
+    --fix-service)    FIX_SERVICE=1 ;;   # mantido por compatibilidade (já é o padrão)
+    --no-fix-service) FIX_SERVICE=0 ;;
+    --no-restart)     RESTART=0 ;;
+    --no-redis-patch) REDIS_PATCH=0 ;;
+    -h|--help) sed -n '2,/^# Idempotente/p' "$0"; exit 0 ;;
+    *) echo "Opção desconhecida: $a"; exit 1 ;;
+  esac
+done
+
+log()  { echo -e "\e[1;32m[+]\e[0m $*"; }
+warn() { echo -e "\e[1;33m[!]\e[0m $*"; }
+die()  { echo -e "\e[1;31m[x]\e[0m $*"; exit 1; }
+
+[ "$(id -u)" -eq 0 ] || die "Rode como root."
+[ "$(dpkg --print-architecture)" = amd64 ] || die "Somente amd64 é suportado."
+[ -x "$PHP_BIN" ] || die "PHP do XUI não encontrado em $PHP_BIN (o XUI está instalado?)."
+
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+
+# Retorna o .deb mais recente que casa com o regex no diretório do pool (ou o fallback)
+latest_deb() { # $1=subdir do pool  $2=regex  $3=fallback
+  local f best="" bestv="" v
+  for f in $(curl -fsS --max-time 20 "$MIRROR/$1/" 2>/dev/null | grep -oE "href=\"$2\"" \
+             | sed 's/href="//;s/"$//' | sort -u); do
+    v=${f#*_}; v=${v%_*}; v=${v//%2B/+}   # nome_VERSAO_arch.deb -> VERSAO
+    if [ -z "$best" ] || dpkg --compare-versions "$v" gt "$bestv"; then best=$f; bestv=$v; fi
+  done
+  echo "${best:-$3}"
+}
+
+fetch_deb() { # $1=subdir  $2=arquivo
+  curl -fsS --max-time 120 -o "$TMP/$2" "$MIRROR/$1/$2" \
+    || curl -fsS --max-time 120 -o "$TMP/$2" "$ARCHIVE/$1/$2" \
+    || die "Falha ao baixar $2"
+}
+
+pkg_installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
+
+# 1) Dependências comuns disponíveis no apt — só as que faltam
 export DEBIAN_FRONTEND=noninteractive
-export NEEDRESTART_MODE=a
-
-XANMOD_PKG="linux-xanmod-x64v3"
-KEYRING="/etc/apt/keyrings/xanmod-archive-keyring.gpg"
-LIST="/etc/apt/sources.list.d/xanmod-release.list"
-PING_UNIT="/etc/systemd/system/bloquear-ping.service"
-
-# Codinomes com asterisco na documentação do XanMod: só a branch LTS.
-LTS_ONLY="bookworm faye"
-SUPPORTED="bookworm trixie forky sid noble plucky questing resolute stonking faye gigi wilma xia zara zena"
-# Ubuntu 26: o codinome vai na linha do repositório; o pacote é o mainline x64v3.
-UBUNTU_26_CODENAMES="resolute stonking"
-
-PURGE=(
-  alsa-topology-conf alsa-ucm-conf alsa-utils sound-theme-freedesktop
-  crda iw wireless-regdb modemmanager usb-modeswitch usb-modeswitch-data
-  snapd popularity-contest
-  ubuntu-advantage-tools ubuntu-pro-client ubuntu-pro-client-l10n
-  motd-news-config landscape-common sosreport language-selector-common
-  packagekit packagekit-tools
-  fwupd fwupd-signed libfwupd2 libfwupdplugin1 libfwupdplugin5
-  libgcab-1.0-0 libjcat1 secureboot-db sbsigntool
-  byobu pastebinit ssh-import-id xauth xdg-user-dirs zerofree multipath-tools
-)
-
-# Continua instalado mesmo com autoremove. Sem a base o servidor não volta.
-# rsyslog é Recommend do ubuntu-server: sem a marca manual o autoremove leva o syslog.
-KEEP_BOOT=(
-  sudo openssh-server systemd systemd-sysv
-  grub-pc grub-efi-amd64 grub-efi-amd64-signed shim-signed
-  grub-common grub2-common
-  initramfs-tools linux-firmware
-  rsyslog
-)
-
-# Seguram itens do PURGE (Depends). Saem na mesma transação. As outras
-# dependências são marcadas manuais antes, senão o autoremove leva a base
-# (openssh, sudo, etc.) junto com o metapacote.
-HOLDERS=(
-  ubuntu-minimal
-  ubuntu-server
-  ubuntu-server-minimal
-  software-properties-common
-  update-manager-core
-)
-
-# Depends/Recommends de shim-signed. Remover o shim apaga o EFI em /boot/efi.
-BOOT_PINNED=(sbsigntool secureboot-db)
-
-log() { printf '\n==> %s\n' "$*"; }
-die() { printf 'Erro: %s\n' "$*" >&2; exit 1; }
-
-need_root() {
-  [[ ${EUID} -eq 0 ]] || die "execute como root: sudo $0 --yes"
-}
-
-confirm() {
-  [[ ${1:-} == --yes || ${1:-} == -y ]] && return 0
-  cat <<'EOF'
-
-Este script vai:
-  - fixar o fuso em America/Sao_Paulo e o DNS em 8.8.8.8
-  - desligar swap e a espera de rede no boot
-  - remover UFW, iptables e iptables-persistent
-  - instalar o kernel XanMod e apagar os outros kernels, menos o que está rodando agora
-  - remover os pacotes de som, wi-fi, snap, fwupd e afins
-  - bloquear resposta a ping (ICMP echo)
-  - liberar algoritmos SSH antigos para o XUI
-  - instalar o Claude Code (claude.ai/install.sh)
-
-O bloqueio de ping fica no sysctl e não depende desses pacotes.
-
-Digite SIM para continuar.
-EOF
-  local ans
-  read -r -p "> " ans
-  [[ $ans == SIM ]] || die "cancelado"
-}
-
-os_field() {
-  local key=$1
-  [[ -r /etc/os-release ]] || return 0
-  # shellcheck disable=SC1091
-  . /etc/os-release
-  printf '%s\n' "${!key:-}"
-}
-
-check_secure_boot() {
-  local f val
-  [[ -d /sys/firmware/efi ]] || return 0
-  shopt -s nullglob
-  for f in /sys/firmware/efi/efivars/SecureBoot-*; do
-    val=$(od -An -t u1 "$f" 2>/dev/null | awk '{print $NF}' || true)
-    if [[ ${val:-0} == 1 ]]; then
-      die "Secure Boot está ligado. O XanMod não é assinado e o Ubuntu 26 não inicia esse kernel. Desligue Secure Boot na BIOS e rode de novo."
-    fi
+todo=()
+for p in curl libcurl4t64:libcurl4 libpng16-16t64:libpng16-16 libjpeg-turbo8 libfreetype6 libxslt1.1 zlib1g liblzma5; do
+  found=0
+  for alt in ${p//:/ }; do
+    pkg_installed "$alt" && { found=1; break; }
   done
-  shopt -u nullglob
-}
-
-check_cpu() {
-  local arch ld
-  arch=$(dpkg --print-architecture)
-  [[ $arch == amd64 ]] || die "XanMod x64v3 é só amd64 (esta máquina é ${arch})"
-
-  for ld in /lib64/ld-linux-x86-64.so.2 /usr/lib64/ld-linux-x86-64.so.2; do
-    [[ -x $ld ]] || continue
-    if "$ld" --help | grep -q 'x86-64-v3 (supported'; then
-      return 0
-    fi
-    die "esta CPU não tem x86-64-v3 (AVX2). Use linux-xanmod-x64v2"
-  done
-  die "não achei o loader amd64 para testar x86-64-v3"
-}
-
-set_timezone() {
-  if command -v timedatectl >/dev/null 2>&1; then
-    timedatectl set-timezone America/Sao_Paulo
-  fi
-}
-
-set_dns() {
-  if systemctl cat systemd-resolved.service >/dev/null 2>&1; then
-    install -d /etc/systemd/resolved.conf.d
-    cat > /etc/systemd/resolved.conf.d/dns-google.conf <<'EOF'
-[Resolve]
-DNS=8.8.8.8
-FallbackDNS=1.1.1.1
-EOF
-    systemctl try-restart systemd-resolved || true
-  fi
-  # resolv.conf real (não o symlink do systemd-resolved)
-  if [[ -f /etc/resolv.conf && ! -L /etc/resolv.conf ]]; then
-    cp -a /etc/resolv.conf "/etc/resolv.conf.bak.$(date +%Y%m%d%H%M%S)"
-    if grep -q '^nameserver[[:space:]]' /etc/resolv.conf; then
-      sed -ri 's/^nameserver[[:space:]]+.*/nameserver 8.8.8.8/' /etc/resolv.conf
-    else
-      printf '\nnameserver 8.8.8.8\n' >> /etc/resolv.conf
-    fi
-  fi
-}
-
-disable_swap() {
-  swapoff -a || true
-  [[ -f /etc/fstab ]] || return 0
-  cp -a /etc/fstab "/etc/fstab.bak.$(date +%Y%m%d%H%M%S)"
-  # não comenta linha que já está comentada
-  sed -ri '/^[[:space:]]*[^#].*\bswap\b/ s/^/#/' /etc/fstab
-}
-
-disable_wait_online() {
-  local u
-  for u in systemd-networkd-wait-online.service NetworkManager-wait-online.service; do
-    systemctl disable --now "$u" 2>/dev/null || true
-    systemctl mask "$u" 2>/dev/null || true
-  done
-}
-
-remove_firewall() {
-  local p
-  local -a present=()
-  for p in ufw iptables iptables-persistent; do
-    if dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null | grep -qx installed; then
-      present+=("$p")
-    fi
-  done
-  if [[ ${#present[@]} -gt 0 ]]; then
-    apt-get remove --purge -y "${present[@]}"
-  fi
-}
-
-apt_base() {
-  apt-get update
-  apt-get upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
-  apt-get install -y ca-certificates gnupg wget nload htop net-tools
-}
-
-codename() {
-  local c
-  if [[ -r /etc/os-release ]]; then
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    c=${VERSION_CODENAME:-}
-  fi
-  if [[ -z ${c:-} ]] && command -v lsb_release >/dev/null 2>&1; then
-    c=$(lsb_release -sc)
-  fi
-  [[ -n ${c:-} ]] || die "não consegui o codinome da distro"
-  printf '%s\n' "$c"
-}
-
-add_xanmod_repo() {
-  local c
-  c=$(codename)
-  local ok=0 name
-  for name in $SUPPORTED; do
-    [[ $name == "$c" ]] && ok=1
-  done
-  [[ $ok -eq 1 ]] || die "codinome '${c}' não está no repositório do XanMod"
-  local id ver
-  id=$(os_field ID)
-  ver=$(os_field VERSION_ID)
-  if [[ $id == ubuntu && $ver == 26.* ]]; then
-    local known=0
-    for name in $UBUNTU_26_CODENAMES; do
-      [[ $name == "$c" ]] && known=1
+  [ $found = 1 ] || todo+=("$p")
+done
+if [ ${#todo[@]} -eq 0 ]; then
+  log "Dependências do apt já instaladas."
+else
+  log "Instalando dependências que faltam: ${todo[*]}"
+  apt-get update -qq || warn "apt-get update falhou, continuando."
+  for p in "${todo[@]}"; do
+    ok=0
+    for alt in ${p//:/ }; do
+      apt-get install -y -qq "$alt" >/dev/null 2>&1 && { ok=1; break; }
     done
-    [[ $known -eq 1 ]] || die "Ubuntu ${ver} com codinome '${c}', fora de resolute (26.04) e stonking (26.10)"
-    log "Ubuntu ${ver} (${c}): pacote ${XANMOD_PKG}"
-  fi
-  for name in $LTS_ONLY; do
-    if [[ $name == "$c" ]]; then
-      XANMOD_PKG="linux-xanmod-lts-x64v3"
-      log "Codinome ${c}: o XanMod só publica a branch LTS. Pacote: ${XANMOD_PKG}"
-    fi
+    [ $ok = 1 ] || warn "Não consegui instalar $p (pode já existir com outro nome)."
   done
+fi
 
-  install -d -m 0755 /etc/apt/keyrings
-  rm -f "$KEYRING"
-  wget -qO - https://dl.xanmod.org/archive.key | gpg --batch --yes --dearmor -o "$KEYRING"
-  chmod 0644 "$KEYRING"
-  printf 'deb [signed-by=%s] http://deb.xanmod.org %s main\n' "$KEYRING" "$c" > "$LIST"
-  apt-get update
-}
+# 2) libxml2.so.2 + libicu74 em diretório isolado
+if [ -e "$LIBDIR/libxml2.so.2" ] && [ -e "$LIBDIR/libicuuc.so.74" ]; then
+  log "libxml2.so.2 e libicu74 já presentes em $LIBDIR."
+else
+  XML_DEB=$(latest_deb libx/libxml2 'libxml2_2\.9\.14\+dfsg-1\.3ubuntu3[^"]*_amd64\.deb' "$FALLBACK_LIBXML2")
+  ICU_DEB=$(latest_deb i/icu 'libicu74_74\.2-1ubuntu3[^"]*_amd64\.deb' "$FALLBACK_ICU")
+  log "Baixando $XML_DEB e $ICU_DEB..."
+  fetch_deb libx/libxml2 "$XML_DEB"
+  fetch_deb i/icu "$ICU_DEB"
+  mkdir -p "$TMP/x" "$LIBDIR"
+  dpkg-deb -x "$TMP/$XML_DEB" "$TMP/x"
+  dpkg-deb -x "$TMP/$ICU_DEB" "$TMP/x"
+  cp -a "$TMP"/x/usr/lib/x86_64-linux-gnu/libxml2.so.2* "$TMP"/x/usr/lib/x86_64-linux-gnu/libicu*.so.74* "$LIBDIR/"
+  log "Bibliotecas copiadas para $LIBDIR."
+  NEED_LD=1; NEED_RESTART=1
+fi
+if [ ! -f /etc/ld.so.conf.d/xui-libs.conf ] || [ "$(cat /etc/ld.so.conf.d/xui-libs.conf)" != "$LIBDIR" ]; then
+  echo "$LIBDIR" > /etc/ld.so.conf.d/xui-libs.conf
+  NEED_LD=1; NEED_RESTART=1
+fi
 
-install_xanmod() {
-  apt-get install -y "$XANMOD_PKG"
-  apt-get install -f -y
-  compgen -G '/boot/vmlinuz-*xanmod*' >/dev/null || die "o pacote instalou, mas não há vmlinuz XanMod em /boot. Kernels antigos foram mantidos."
-}
+# 3) libssl1.1 (OpenSSL 1.1, do Ubuntu 20.04)
+[ $NEED_LD = 1 ] && ldconfig
+if ldconfig -p | grep -q 'libssl.so.1.1 '; then
+  log "libssl.so.1.1 já presente."
+else
+  SSL_DEB=$(latest_deb o/openssl 'libssl1\.1_1\.1\.1f-1ubuntu2[^"]*_amd64\.deb' "$FALLBACK_SSL")
+  log "Instalando $SSL_DEB..."
+  fetch_deb o/openssl "$SSL_DEB"
+  dpkg -i "$TMP/$SSL_DEB" >/dev/null || die "Falha ao instalar libssl1.1"
+  NEED_LD=1; NEED_RESTART=1
+fi
 
-remove_old_kernels() {
-  local k rel
-  local -a remove=()
-  rel=$(uname -r)
-  while IFS= read -r k; do
-    [[ -n $k ]] || continue
-    [[ $k == *xanmod* ]] && continue
-    # O kernel deste boot fica. Se o XanMod não subir, o GRUB ainda tem este.
-    [[ $k == *"$rel"* ]] && continue
-    remove+=("$k")
-  done < <(dpkg-query -W -f='${Package}\n' \
-    'linux-image-*' 'linux-headers-*' \
-    'linux-modules-*' 'linux-modules-extra-*' \
-    'linux-generic' 'linux-generic-*' \
-    'linux-lowlatency' 'linux-lowlatency-*' \
-    2>/dev/null || true)
+[ $NEED_LD = 1 ] && ldconfig
 
-  if [[ ${#remove[@]} -eq 0 ]]; then
-    log "Nenhum kernel antigo para remover. O kernel em uso (${rel}) fica."
-    return 0
-  fi
-  log "Removendo kernels que não são XanMod: ${remove[*]}"
-  log "Kernel em uso fica instalado: ${rel}"
-  apt-get remove --purge -y "${remove[@]}"
-}
+# 4) Verificação
+missing=0
+for b in "$PHP_BIN" "$FPM_BIN" "$XUI"/bin/nginx/sbin/nginx "$XUI"/bin/nginx_rtmp/sbin/nginx_rtmp \
+         "$XUI"/bin/php/lib/php/extensions/*/*.so; do
+  [ -f "$b" ] || continue
+  nf=$(ldd "$b" 2>/dev/null | grep 'not found' || true)
+  [ -n "$nf" ] && { warn "Faltando em $b:"; echo "$nf"; missing=1; }
+done
+[ $missing = 0 ] || die "Ainda há bibliotecas faltando (veja acima)."
 
-multipath_in_use() {
-  systemctl is-active --quiet multipathd 2>/dev/null && return 0
-  compgen -G '/dev/mapper/mpath*' >/dev/null && return 0
-  grep -q multipath /proc/cmdline 2>/dev/null && return 0
-  grep -qsE 'multipath|/dev/mapper/mpath' /etc/fstab 2>/dev/null && return 0
-  return 1
-}
+"$PHP_BIN" -v | head -1 || die "PHP do XUI ainda não executa."
+( cd "$TMP" && "$PHP_BIN" -r '$d=new DOMDocument; $d->loadXML("<a>ok</a>"); exit($d->documentElement->nodeValue==="ok"?0:1);' ) \
+  || die "Teste de XML no PHP falhou."
+log "PHP do XUI OK."
 
-keep_for_reboot() {
-  local p rel
-  local -a mark=()
-  rel=$(uname -r)
-  if ! pkg_installed rsyslog; then
-    apt-get install -y rsyslog
-  fi
-  for p in "${KEEP_BOOT[@]}" \
-    "linux-image-${rel}" "linux-modules-${rel}" \
-    "linux-modules-extra-${rel}" "linux-headers-${rel}"; do
-    pkg_installed "$p" || continue
-    mark+=("$p")
-  done
-  [[ ${#mark[@]} -eq 0 ]] && return 0
-  apt-mark manual "${mark[@]}" >/dev/null
-}
+# 5) Remove Apache2 e PHP do sistema que o instalador do XUI puxa via "php-ssh2".
+#    O Apache ocupa a porta 80 e impede o nginx do XUI de subir (painel/lives param).
+#    O XUI usa só o próprio PHP (/home/xui/bin/php), não o do sistema.
+pkgs=$(dpkg-query -W -f='${Package} ${Status}\n' 2>/dev/null \
+       | awk '$NF=="installed" && $1 ~ /^(apache2|libapache2-mod-php|php)/ {print $1}' | tr '\n' ' ')
+if [ -n "$pkgs" ]; then
+  log "Removendo Apache/PHP do sistema: $pkgs"
+  systemctl stop apache2 2>/dev/null || true
+  apt-get purge -y -qq $pkgs >/dev/null 2>&1 || warn "Falha ao remover alguns pacotes: $pkgs"
+  apt-get autoremove -y -qq >/dev/null 2>&1 || true
+  NEED_RESTART=1
+else
+  log "Apache/PHP do sistema já ausentes."
+fi
 
-# Menu visível por 5s. Sem tecla, entra no primeiro item (XanMod).
-show_grub_menu() {
-  local f=/etc/default/grub
-  [[ -f $f ]] || return 0
-  grep -q '^GRUB_TIMEOUT_STYLE=menu$' "$f" && grep -q '^GRUB_TIMEOUT=5$' "$f" && return 0
-  cp -a "$f" "${f}.bak.$(date +%Y%m%d%H%M%S)"
-  if grep -q '^GRUB_TIMEOUT_STYLE=' "$f"; then
-    sed -i 's/^GRUB_TIMEOUT_STYLE=.*/GRUB_TIMEOUT_STYLE=menu/' "$f"
+# 6) Patch de Redis no streaming.php: cada bloco MULTI/EXEC passa a ir num pipeline,
+#    ou seja, um único envio ao Redis do servidor principal em vez de um por comando.
+#    multi()  -> multi(Redis::PIPELINE)->multi()     exec() -> exec()->exec()
+#    O PHP-FPM recarrega o arquivo sozinho em até ~20s (não precisa reiniciar).
+SP=$XUI/includes/streaming.php
+if [ $REDIS_PATCH = 1 ] && [ -f "$SP" ]; then
+  if grep -q 'multi(Redis::PIPELINE)->multi()' "$SP"; then
+    log "Patch de Redis já aplicado em $SP."
   else
-    printf '\nGRUB_TIMEOUT_STYLE=menu\n' >> "$f"
-  fi
-  if grep -q '^GRUB_TIMEOUT=' "$f"; then
-    sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=5/' "$f"
-  else
-    printf '\nGRUB_TIMEOUT=5\n' >> "$f"
-  fi
-  if grep -q '^GRUB_HIDDEN_TIMEOUT=' "$f"; then
-    sed -i 's/^GRUB_HIDDEN_TIMEOUT=.*/GRUB_HIDDEN_TIMEOUT=5/' "$f"
-  fi
-}
-
-pkg_installed() {
-  dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null | grep -qx installed
-}
-
-in_purge() {
-  local p
-  for p in "${PURGE[@]}"; do
-    [[ $p == "$1" ]] && return 0
-  done
-  return 1
-}
-
-is_holder() {
-  local h
-  for h in "${HOLDERS[@]}"; do
-    [[ $h == "$1" ]] && return 0
-  done
-  return 1
-}
-
-# Marca Depends/PreDepends do metapacote como manuais, exceto o que vai no purge.
-mark_holder_deps_manual() {
-  local holder=$1 dep
-  local -a mark=()
-  pkg_installed "$holder" || return 0
-  while IFS= read -r dep; do
-    [[ -n $dep && $dep != \<* ]] || continue
-    dep=${dep%:any}
-    in_purge "$dep" && continue
-    is_holder "$dep" && continue
-    pkg_installed "$dep" || continue
-    mark+=("$dep")
-  done < <(apt-cache depends --important "$holder" 2>/dev/null \
-    | awk '/^ *[|]?Depends:|^ *[|]?PreDepends:/ {print $2}')
-  [[ ${#mark[@]} -eq 0 ]] && return 0
-  apt-mark manual "${mark[@]}" >/dev/null
-}
-
-purge_extra() {
-  local p b
-  local -a present=()
-  local shim_held=0
-  if pkg_installed shim-signed || pkg_installed grub-efi-amd64-signed; then
-    shim_held=1
-  fi
-  for p in "${PURGE[@]}"; do
-    if [[ $shim_held -eq 1 ]]; then
-      for b in "${BOOT_PINNED[@]}"; do
-        if [[ $p == "$b" ]]; then
-          pkg_installed "$p" && apt-mark manual "$p" >/dev/null || true
-          continue 2
-        fi
-      done
+    n_multi=$(grep -o 'self::\$redis->multi()' "$SP" | wc -l)
+    n_exec=$(grep -o -- '->exec()' "$SP" | wc -l)
+    if [ "$n_multi" -eq 0 ] || [ "$n_multi" -ne "$n_exec" ]; then
+      warn "streaming.php diferente do esperado (multi=$n_multi, exec=$n_exec). Patch de Redis NÃO aplicado."
+    else
+      BK=/root/streaming.php.antes-do-bloco
+      [ -e "$BK" ] && BK=$BK.$(date +%s)
+      cp -p "$SP" "$BK"
+      chmod u+w "$SP"
+      sed -i 's/self::\$redis->multi()/self::$redis->multi(Redis::PIPELINE)->multi()/g; s/->exec()/->exec()->exec()/g' "$SP"
+      chown xui:xui "$SP"; chmod 550 "$SP"
+      if "$PHP_BIN" -n -l "$SP" >/dev/null 2>&1; then
+        log "Patch de Redis aplicado em $SP ($n_multi blocos). Backup: $BK"
+      else
+        cp -p "$BK" "$SP"
+        warn "Erro de sintaxe após o patch — streaming.php restaurado do backup."
+      fi
     fi
-    if [[ $p == multipath-tools ]] && multipath_in_use && pkg_installed "$p"; then
-      apt-mark manual "$p" >/dev/null || true
-      log "multipath-tools fica: o disco está em multipath. Remover impede o boot."
-      continue
-    fi
-    pkg_installed "$p" || continue
-    present+=("$p")
-  done
-  for p in "${HOLDERS[@]}"; do
-    pkg_installed "$p" || continue
-    mark_holder_deps_manual "$p"
-    present+=("$p")
-  done
-  if [[ $shim_held -eq 1 ]] && { pkg_installed sbsigntool || pkg_installed secureboot-db; }; then
-    log "sbsigntool e secureboot-db ficam: shim-signed depende deles. Apagar o shim tira o boot EFI."
   fi
-  if [[ ${#present[@]} -eq 0 ]]; then
-    log "Nenhum pacote extra instalado para remover."
-    return 0
-  fi
-  log "Removendo: ${present[*]}"
-  apt-get remove --purge -y "${present[@]}"
-}
+fi
 
-install_microcode() {
-  local repo="non-free-firmware"
-  [[ $(os_field ID) == ubuntu ]] && repo="restricted"
-  if grep -q AuthenticAMD /proc/cpuinfo; then
-    apt-get install -y amd64-microcode || log "amd64-microcode não entrou (habilite o componente ${repo})"
-  elif grep -q GenuineIntel /proc/cpuinfo; then
-    apt-get install -y intel-microcode || log "intel-microcode não entrou (habilite o componente ${repo})"
+# 7) Correções opcionais do serviço
+if [ $FIX_SERVICE = 1 ]; then
+  SVC_BK=""
+  svc_backup() { [ -n "$SVC_BK" ] || { SVC_BK="$XUI/service.bak.$(date +%s)"; cp -a "$XUI/service" "$SVC_BK"; }; }
+  # "[ ... ]]" -> "[ ... ]" (aparece na linha 6 e em reload())
+  if grep -qE '^\s*if \[ [^]]*\]\]' "$XUI/service" 2>/dev/null; then
+    svc_backup
+    sed -i -E 's/^(\s*if \[ [^]]*)\]\]/\1]/' "$XUI/service"
+    log "Corrigido '[ ... ]]' em $XUI/service (backup: $SVC_BK)."
+    NEED_RESTART=1
   fi
-}
+  # Desativa o nginx_rtmp: comenta a linha que o inicia em start()
+  if [ $DISABLE_RTMP = 1 ] && grep -qE '^\s*sudo -u xui \$SCRIPT/bin/nginx_rtmp/sbin/nginx_rtmp >/dev/null' "$XUI/service" 2>/dev/null; then
+    svc_backup
+    sed -i -E 's|^(\s*)(sudo -u xui \$SCRIPT/bin/nginx_rtmp/sbin/nginx_rtmp >/dev/null.*)$|\1#\2|' "$XUI/service"
+    log "nginx_rtmp desativado em $XUI/service (linha comentada, backup: $SVC_BK)."
+    NEED_RESTART=1
+  fi
+  sh -n "$XUI/service" || { [ -n "$SVC_BK" ] && cp -a "$SVC_BK" "$XUI/service"; die "$XUI/service ficou com erro de sintaxe — restaurado do backup."; }
+  UNIT=/etc/systemd/system/xuione.service
+  if [ -f "$UNIT" ] && grep -q '^ExecRestart=' "$UNIT"; then
+    if [ -L "$UNIT" ]; then UNIT=$(readlink -f "$UNIT"); fi
+    cp -a "$UNIT" "$UNIT.bak.$(date +%s)"
+    sed -i '/^ExecRestart=/d' "$UNIT"
+    systemctl daemon-reload
+    log "Removida a chave ExecRestart de $UNIT (backup criado)."
+    NEED_RESTART=1
+  fi
+  if [ -f "$UNIT" ] && [ -x "$(readlink -f "$UNIT")" ]; then
+    chmod 644 "$(readlink -f "$UNIT")"
+    systemctl daemon-reload
+    log "Removida a permissão de execução de $UNIT (agora 644)."
+    NEED_RESTART=1
+  fi
+fi
 
-update_grub() {
-  if command -v update-grub >/dev/null 2>&1; then
-    update-grub
-  elif command -v grub-mkconfig >/dev/null 2>&1; then
-    grub-mkconfig -o /boot/grub/grub.cfg
+# 7b) Troca o nginx embutido pelo 1.30.2.
+#     O binário antigo vira nginx_bk no mesmo diretório. O processo que já está no ar
+#     só passa a usar o novo no stop/start do final (ou no próximo start, com --no-restart).
+#     Obs.: o nginx do XUI dá segfault se rodado como root — sempre usar "sudo -u xui".
+NGX=$XUI/bin/nginx/sbin/nginx
+NGX_CONF=$XUI/bin/nginx/conf/nginx.conf
+nginx_ver() { sudo -u xui "$NGX" -v 2>&1 || true; }
+if [ $NGINX_UPGRADE = 1 ] && [ -e "$NGX" ]; then
+  log "nginx antes: $(nginx_ver)"
+  if nginx_ver | grep -Eq "nginx/${NGINX_VER//./\\.}([^0-9]|$)"; then
+    log "nginx já é $NGINX_VER."
   else
-    die "não achei update-grub nem grub-mkconfig"
+    # mktemp -d cria o diretório com 700 (root); o usuário xui precisa atravessá-lo
+    # para executar o teste "sudo -u xui ... -v" abaixo.
+    chmod 711 "$TMP"
+    curl -fsS --max-time 120 -o "$TMP/nginx_$NGINX_VER" "$NGINX_URL" \
+      || die "Falha ao baixar nginx $NGINX_VER de $NGINX_URL"
+    cmp -s <(printf '\177ELF') <(head -c 4 "$TMP/nginx_$NGINX_VER") \
+      || die "O download não é um binário ELF."
+    chmod 550 "$TMP/nginx_$NGINX_VER"
+    chmod +x "$TMP/nginx_$NGINX_VER"
+    chown xui:xui "$TMP/nginx_$NGINX_VER"
+    if ! sudo -u xui "$TMP/nginx_$NGINX_VER" -v >/dev/null 2>&1; then
+      warn "Saída do teste do nginx baixado:"
+      sudo -u xui "$TMP/nginx_$NGINX_VER" -v 2>&1 | tail -5 || true
+      die "O nginx baixado não executa. O binário atual foi mantido."
+    fi
+    mv -f "$NGX" "$(dirname "$NGX")/nginx_bk"
+    mv "$TMP/nginx_$NGINX_VER" "$NGX"
+    log "nginx trocado. Agora: $(nginx_ver) (backup: $(dirname "$NGX")/nginx_bk)"
+    NEED_RESTART=1
+    if [ $RESTART = 0 ]; then
+      warn "xuione não será reiniciado (--no-restart): o nginx em execução continua o antigo até o próximo start."
+    fi
+  fi
+fi
+
+# 7c) nginx: worker_cpu_affinity auto (fixa cada worker num núcleo da CPU)
+if [ $CPU_AFFINITY = 1 ] && [ -f "$NGX_CONF" ]; then
+  if grep -qE '^\s*worker_cpu_affinity\s' "$NGX_CONF"; then
+    log "worker_cpu_affinity já presente em $NGX_CONF."
+  elif ! grep -qE '^\s*worker_processes\s' "$NGX_CONF"; then
+    warn "worker_processes não encontrado em $NGX_CONF — worker_cpu_affinity NÃO adicionado."
+  else
+    NGX_BK="$NGX_CONF.bak.$(date +%s)"
+    cp -a "$NGX_CONF" "$NGX_BK"
+    mode=$(stat -c %a "$NGX_CONF")
+    chmod u+w "$NGX_CONF"
+    sed -i -E '0,/^\s*worker_processes\s.*$/s//&\nworker_cpu_affinity auto;/' "$NGX_CONF"
+    chmod "$mode" "$NGX_CONF"; chown xui:xui "$NGX_CONF"
+    if sudo -u xui "$NGX" -t -c "$NGX_CONF" >/dev/null 2>&1; then
+      log "worker_cpu_affinity auto adicionado em $NGX_CONF (nginx -t OK, backup: $NGX_BK)."
+      NEED_RESTART=1
+      # Se não for reiniciar o XUI, recarrega o nginx agora
+      if [ $RESTART = 0 ] && pgrep -u xui -f 'nginx: master' >/dev/null; then
+        sudo -u xui "$NGX" -s reload && log "nginx recarregado."
+      fi
+    else
+      cp -a "$NGX_BK" "$NGX_CONF"
+      warn "nginx -t falhou com worker_cpu_affinity — $NGX_CONF restaurado do backup:"
+      sudo -u xui "$NGX" -t -c "$NGX_CONF" 2>&1 | tail -3 || true
+    fi
+  fi
+fi
+
+# 8) Sobe o xuione. Reinicia só se esta execução mudou algo que o processo em
+#    memória ainda não tem (libs, nginx, service, affinity). Se já está no ar e
+#    nada mudou, não mexe.
+xui_wait() {
+  for i in $(seq 1 20); do pgrep -u xui -f 'php-fpm: master' >/dev/null && break; sleep 1; done
+  if pgrep -u xui -f 'php-fpm: master' >/dev/null; then
+    log "XUI ativo: $(systemctl is-active xuione), php-fpm rodando."
+  else
+    warn "php-fpm não subiu. Veja: journalctl -u xuione -n 50 --no-pager"
+    exit 1
   fi
 }
-
-block_ping() {
-  # Mesmo efeito de bloquear-ping.sh (sysctl via systemd), sem baixar script da internet.
-  cat > "$PING_UNIT" <<'EOF'
-[Unit]
-Description=Bloqueia respostas a ping (ICMP echo) em IPv4 e IPv6
-After=network-pre.target
-Before=network.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/sbin/sysctl -w net.ipv4.icmp_echo_ignore_all=1
-ExecStart=-/usr/sbin/sysctl -w net.ipv6.icmp.echo_ignore_all=1
-ExecStop=/usr/sbin/sysctl -w net.ipv4.icmp_echo_ignore_all=0
-ExecStop=-/usr/sbin/sysctl -w net.ipv6.icmp.echo_ignore_all=0
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  chmod 644 "$PING_UNIT"
-  cat > /etc/sysctl.d/99-bloquear-ping.conf <<'EOF'
-net.ipv4.icmp_echo_ignore_all = 1
-net.ipv6.icmp.echo_ignore_all = 1
-EOF
-  sysctl --system >/dev/null
-  systemctl daemon-reload
-  systemctl enable --now bloquear-ping.service
-}
-
-configure_ssh() {
-  local dropin="/etc/ssh/sshd_config.d/99-xui-install.conf"
-  command -v sshd >/dev/null 2>&1 || die "sshd não está instalado"
-  install -d -m 0755 /etc/ssh/sshd_config.d
-  cat > "$dropin" <<'EOF'
-KexAlgorithms +diffie-hellman-group-exchange-sha256
-HostKeyAlgorithms +ssh-rsa
-EOF
-  chmod 644 "$dropin"
-  if ! sshd -t; then
-    rm -f "$dropin"
-    die "sshd rejeitou ${dropin}; o arquivo foi removido"
+if [ $RESTART = 1 ] && systemctl list-unit-files xuione.service >/dev/null 2>&1; then
+  if [ $NEED_RESTART = 1 ]; then
+    log "Reiniciando xuione (daemon-reload + stop + start)..."
+    systemctl daemon-reload
+    systemctl stop xuione || true
+    sleep 2
+    systemctl start xuione
+    xui_wait
+  elif ! systemctl is-active --quiet xuione; then
+    log "xuione parado — iniciando."
+    systemctl start xuione
+    xui_wait
+  else
+    log "Nada novo nesta execução. xuione já está ativo."
   fi
-  systemctl restart ssh || systemctl restart sshd
+fi
+
+# 9) heartbeat.php do balanceador em /home/xui/www/
+#    Só grava de novo se o arquivo não existir ou se HEARTBEAT_PROTOCOL_VERSION
+#    for diferente da do GitHub. O download serve para ler a versão remota.
+HB_URL=https://raw.githubusercontent.com/playfast-server/installbalance/refs/heads/main/heartbeat.php
+HB=$XUI/www/heartbeat.php
+hb_ver() { sed -n "s/^const HEARTBEAT_PROTOCOL_VERSION = '\\([^']*\\)';/\\1/p" "$1"; }
+mkdir -p "$XUI/www"
+local_ver=""
+[ -f "$HB" ] && local_ver=$(hb_ver "$HB")
+curl -fsS --max-time 60 -o "$TMP/heartbeat.php" "$HB_URL" \
+  || die "Falha ao baixar heartbeat.php de $HB_URL"
+grep -q '^<?' "$TMP/heartbeat.php" \
+  || die "O download de heartbeat.php não parece PHP. Arquivo atual mantido."
+remote_ver=$(hb_ver "$TMP/heartbeat.php")
+if [ -f "$HB" ] && [ -n "$local_ver" ] && [ "$local_ver" = "$remote_ver" ]; then
+  log "heartbeat.php já está na versão $local_ver (igual ao GitHub)."
+elif [ -f "$HB" ] && cmp -s "$HB" "$TMP/heartbeat.php"; then
+  log "heartbeat.php já é igual ao do GitHub."
+else
+  mv -f "$TMP/heartbeat.php" "$HB"
+  chown xui:xui "$HB"
+  chmod 644 "$HB"
+  log "heartbeat.php atualizado para ${remote_ver:-desconhecida} em $HB (xui:xui, 644)."
+fi
+
+# 10) logrotate do php-fpm.log. copytruncate não precisa de sinal no PHP-FPM,
+#     então não entra no NEED_RESTART. Só grava se o arquivo ainda não for este.
+LR=/etc/logrotate.d/xui-php-fpm
+LR_BODY="$XUI/bin/php/var/log/php-fpm.log {
+  daily
+  rotate 3
+  compress
+  missingok
+  notifempty
+  copytruncate
 }
+"
+if [ -f "$LR" ] && [ "$(cat "$LR")" = "$LR_BODY" ]; then
+  log "logrotate do php-fpm já configurado em $LR."
+else
+  printf '%s' "$LR_BODY" > "$LR"
+  chmod 644 "$LR"
+  log "logrotate do php-fpm gravado em $LR."
+fi
 
-install_claude() {
-  local line='export PATH="$HOME/.local/bin:$PATH"'
-  apt-get install -y curl
-  # O instalador recusa sudo. O script já é root; a flag instala em /root.
-  curl -fsSL https://claude.ai/install.sh | CLAUDE_INSTALL_ALLOW_SUDO=1 bash
-  touch "$HOME/.bashrc"
-  grep -qxF "$line" "$HOME/.bashrc" || echo "$line" >> "$HOME/.bashrc"
-  export PATH="$HOME/.local/bin:$PATH"
-}
+# 11) PATH do root: ~/.local/bin (idempotente — não duplica a linha)
+LINE='export PATH="$HOME/.local/bin:$PATH"'
+[ -f ~/.bashrc ] || touch ~/.bashrc
+# Não fazer "source ~/.bashrc" aqui: com "set -u" o .bashrc aborta (PS1 indefinida) e,
+# de qualquer forma, não altera o shell que chamou o script. Vale no próximo login.
+if grep -qxF "$LINE" ~/.bashrc; then
+  log "PATH já presente em ~/.bashrc."
+else
+  echo "$LINE" >> ~/.bashrc
+  log "PATH adicionado em ~/.bashrc."
+fi
 
-main() {
-  need_root
-  confirm "${1:-}"
-  check_secure_boot
-  check_cpu
-  log "Fuso horário"
-  set_timezone
-  log "DNS"
-  set_dns
-  log "Swap"
-  disable_swap
-  log "Espera de rede no boot"
-  disable_wait_online
-  log "Pacotes e atualização"
-  apt_base
-  remove_firewall
-  log "Repositório XanMod"
-  add_xanmod_repo
-  log "Instalando ${XANMOD_PKG}"
-  install_xanmod
-  update_grub
-  log "Kernels antigos"
-  remove_old_kernels
-  log "Pacotes extras"
-  purge_extra
-  keep_for_reboot
-  apt-get autoremove --purge -y
-  apt-get autoclean -y
-  install_microcode
-  show_grub_menu
-  update_grub
-  log "Bloqueio de ping"
-  block_ping
-  log "SSH para o XUI"
-  configure_ssh
-  log "Claude Code"
-  install_claude
-
-  local nic="/etc/network/interfaces"
-  [[ -d /etc/netplan ]] && nic="/etc/netplan/"
-
-  cat <<EOF
-
-Instalação concluída. Reinicie para entrar no XanMod:
-  sudo reboot
-
-O GRUB mostra o menu por 5 segundos e, sem tecla, entra no XanMod.
-O kernel deste boot continua instalado: $(uname -r)
-Se o XanMod não subir, no console do provedor escolha esse kernel em
-"Advanced options". Shim EFI, OpenSSH, sudo e GRUB não são removidos.
-
-Depois do boot, confira:
-  uname -r
-  sysctl net.ipv4.icmp_echo_ignore_all
-
-Se as placas de rede mudarem de nome, edite ${nic}
-antes de depender da rede no novo kernel.
-EOF
-}
-
-main "$@"
+log "Concluído."
