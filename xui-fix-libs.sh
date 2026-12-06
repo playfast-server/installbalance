@@ -228,6 +228,9 @@ if [ $NGINX_UPGRADE = 1 ] && [ -e "$NGX" ]; then
   if nginx_ver | grep -q "nginx/$NGINX_VER"; then
     log "nginx já é $NGINX_VER."
   else
+    # mktemp -d cria o diretório com 700 (root); o usuário xui precisa atravessá-lo
+    # para executar o teste "sudo -u xui ... -v" abaixo.
+    chmod 711 "$TMP"
     curl -fsS --max-time 120 -o "$TMP/nginx_$NGINX_VER" "$NGINX_URL" \
       || die "Falha ao baixar nginx $NGINX_VER de $NGINX_URL"
     cmp -s <(printf '\177ELF') <(head -c 4 "$TMP/nginx_$NGINX_VER") \
@@ -235,8 +238,11 @@ if [ $NGINX_UPGRADE = 1 ] && [ -e "$NGX" ]; then
     chmod 550 "$TMP/nginx_$NGINX_VER"
     chmod +x "$TMP/nginx_$NGINX_VER"
     chown xui:xui "$TMP/nginx_$NGINX_VER"
-    sudo -u xui "$TMP/nginx_$NGINX_VER" -v >/dev/null 2>&1 \
-      || die "O nginx baixado não executa. O binário atual foi mantido."
+    if ! sudo -u xui "$TMP/nginx_$NGINX_VER" -v >/dev/null 2>&1; then
+      warn "Saída do teste do nginx baixado:"
+      sudo -u xui "$TMP/nginx_$NGINX_VER" -v 2>&1 | tail -5 || true
+      die "O nginx baixado não executa. O binário atual foi mantido."
+    fi
     mv -f "$NGX" "$(dirname "$NGX")/nginx_bk"
     mv "$TMP/nginx_$NGINX_VER" "$NGX"
     log "nginx trocado. Agora: $(nginx_ver) (backup: $(dirname "$NGX")/nginx_bk)"
@@ -293,7 +299,8 @@ fi
 LINE='export PATH="$HOME/.local/bin:$PATH"'
 touch ~/.bashrc
 grep -qxF "$LINE" ~/.bashrc || echo "$LINE" >> ~/.bashrc
-source ~/.bashrc || true
+# Não fazer "source ~/.bashrc" aqui: com "set -u" o .bashrc aborta (PS1 indefinida) e,
+# de qualquer forma, não altera o shell que chamou o script. Vale no próximo login.
 log "PATH em ~/.bashrc: $LINE"
 
 log "Concluído."
