@@ -9,14 +9,16 @@
 # (Ubuntu 20.04) se faltar, instala as demais libs via apt, remove Apache2/PHP do sistema
 # (puxados pelo instalador via php-ssh2; o Apache toma a porta 80), aplica o patch de
 # Redis em includes/streaming.php (pipeline + multi), troca o nginx embutido pelo
-# 1.30.2, baixa heartbeat.php para www/, corrige o service e reinicia o XUI.
+# 1.30.2, baixa heartbeat.php para www/, configura o logrotate do php-fpm.log
+# (copytruncate, sem reiniciar o PHP), ativa o fail2ban no SSH sem banir o IP
+# do MySQL, corrige o service e reinicia o XUI.
 #
-# Uso:  sudo ./xui-fix-libs.sh            (faz TUDO por padrão, inclusive reiniciar)
+# Uso:  sudo ./xui-fix-libs.sh            (faz o que falta, inclusive reiniciar se mudou algo)
 #       sudo ./xui-fix-libs.sh [--no-fix-service] [--no-restart] [--no-redis-patch]
 #   (padrão)          corrige os "[ ... ]]" de /home/xui/service, comenta a linha que
 #                     inicia o nginx_rtmp, remove a chave inválida ExecRestart da unit
-#                     systemd e tira a permissão de execução da unit. No final faz
-#                     daemon-reload + stop + start do xuione.
+#                     systemd e tira a permissão de execução da unit. No final reinicia
+#                     o xuione só se algo mudou nesta execução, ou inicia se estiver parado.
 #   --keep-rtmp       não comenta a linha do nginx_rtmp
 #   --no-cpu-affinity não adiciona "worker_cpu_affinity auto;" no nginx.conf do XUI
 #                     (por padrão adiciona, testa com nginx -t e restaura se falhar)
@@ -25,7 +27,7 @@
 #   --no-restart      não reinicia o serviço xuione no final
 #   --no-redis-patch  não altera /home/xui/includes/streaming.php
 #
-# Idempotente: pode ser rodado várias vezes.
+# Idempotente: a segunda execução só faz o que ainda falta.
 
 set -euo pipefail
 
@@ -44,6 +46,7 @@ NGINX_URL=http://138.199.9.175:80/nginx_1.30.2
 NGINX_VER=1.30.2
 
 FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1; DISABLE_RTMP=1; CPU_AFFINITY=1; NGINX_UPGRADE=1
+NEED_RESTART=0; NEED_LD=0
 for a in "$@"; do
   case $a in
     --no-cpu-affinity) CPU_AFFINITY=0 ;;
@@ -85,17 +88,31 @@ fetch_deb() { # $1=subdir  $2=arquivo
     || die "Falha ao baixar $2"
 }
 
-# 1) Dependências comuns disponíveis no apt
-log "Instalando dependências do apt (curl, libcurl, libpng, libjpeg, freetype, libxslt)..."
+pkg_installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
+
+# 1) Dependências comuns disponíveis no apt — só as que faltam
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq || warn "apt-get update falhou, continuando."
+todo=()
 for p in curl libcurl4t64:libcurl4 libpng16-16t64:libpng16-16 libjpeg-turbo8 libfreetype6 libxslt1.1 zlib1g liblzma5; do
-  ok=0
+  found=0
   for alt in ${p//:/ }; do
-    apt-get install -y -qq "$alt" >/dev/null 2>&1 && { ok=1; break; }
+    pkg_installed "$alt" && { found=1; break; }
   done
-  [ $ok = 1 ] || warn "Não consegui instalar $p (pode já existir com outro nome)."
+  [ $found = 1 ] || todo+=("$p")
 done
+if [ ${#todo[@]} -eq 0 ]; then
+  log "Dependências do apt já instaladas."
+else
+  log "Instalando dependências que faltam: ${todo[*]}"
+  apt-get update -qq || warn "apt-get update falhou, continuando."
+  for p in "${todo[@]}"; do
+    ok=0
+    for alt in ${p//:/ }; do
+      apt-get install -y -qq "$alt" >/dev/null 2>&1 && { ok=1; break; }
+    done
+    [ $ok = 1 ] || warn "Não consegui instalar $p (pode já existir com outro nome)."
+  done
+fi
 
 # 2) libxml2.so.2 + libicu74 em diretório isolado
 if [ -e "$LIBDIR/libxml2.so.2" ] && [ -e "$LIBDIR/libicuuc.so.74" ]; then
@@ -111,11 +128,15 @@ else
   dpkg-deb -x "$TMP/$ICU_DEB" "$TMP/x"
   cp -a "$TMP"/x/usr/lib/x86_64-linux-gnu/libxml2.so.2* "$TMP"/x/usr/lib/x86_64-linux-gnu/libicu*.so.74* "$LIBDIR/"
   log "Bibliotecas copiadas para $LIBDIR."
+  NEED_LD=1; NEED_RESTART=1
 fi
-echo "$LIBDIR" > /etc/ld.so.conf.d/xui-libs.conf
+if [ ! -f /etc/ld.so.conf.d/xui-libs.conf ] || [ "$(cat /etc/ld.so.conf.d/xui-libs.conf)" != "$LIBDIR" ]; then
+  echo "$LIBDIR" > /etc/ld.so.conf.d/xui-libs.conf
+  NEED_LD=1; NEED_RESTART=1
+fi
 
 # 3) libssl1.1 (OpenSSL 1.1, do Ubuntu 20.04)
-ldconfig
+[ $NEED_LD = 1 ] && ldconfig
 if ldconfig -p | grep -q 'libssl.so.1.1 '; then
   log "libssl.so.1.1 já presente."
 else
@@ -123,9 +144,10 @@ else
   log "Instalando $SSL_DEB..."
   fetch_deb o/openssl "$SSL_DEB"
   dpkg -i "$TMP/$SSL_DEB" >/dev/null || die "Falha ao instalar libssl1.1"
+  NEED_LD=1; NEED_RESTART=1
 fi
 
-ldconfig
+[ $NEED_LD = 1 ] && ldconfig
 
 # 4) Verificação
 missing=0
@@ -152,6 +174,9 @@ if [ -n "$pkgs" ]; then
   systemctl stop apache2 2>/dev/null || true
   apt-get purge -y -qq $pkgs >/dev/null 2>&1 || warn "Falha ao remover alguns pacotes: $pkgs"
   apt-get autoremove -y -qq >/dev/null 2>&1 || true
+  NEED_RESTART=1
+else
+  log "Apache/PHP do sistema já ausentes."
 fi
 
 # 6) Patch de Redis no streaming.php: cada bloco MULTI/EXEC passa a ir num pipeline,
@@ -193,12 +218,14 @@ if [ $FIX_SERVICE = 1 ]; then
     svc_backup
     sed -i -E 's/^(\s*if \[ [^]]*)\]\]/\1]/' "$XUI/service"
     log "Corrigido '[ ... ]]' em $XUI/service (backup: $SVC_BK)."
+    NEED_RESTART=1
   fi
   # Desativa o nginx_rtmp: comenta a linha que o inicia em start()
   if [ $DISABLE_RTMP = 1 ] && grep -qE '^\s*sudo -u xui \$SCRIPT/bin/nginx_rtmp/sbin/nginx_rtmp >/dev/null' "$XUI/service" 2>/dev/null; then
     svc_backup
     sed -i -E 's|^(\s*)(sudo -u xui \$SCRIPT/bin/nginx_rtmp/sbin/nginx_rtmp >/dev/null.*)$|\1#\2|' "$XUI/service"
     log "nginx_rtmp desativado em $XUI/service (linha comentada, backup: $SVC_BK)."
+    NEED_RESTART=1
   fi
   sh -n "$XUI/service" || { [ -n "$SVC_BK" ] && cp -a "$SVC_BK" "$XUI/service"; die "$XUI/service ficou com erro de sintaxe — restaurado do backup."; }
   UNIT=/etc/systemd/system/xuione.service
@@ -208,11 +235,13 @@ if [ $FIX_SERVICE = 1 ]; then
     sed -i '/^ExecRestart=/d' "$UNIT"
     systemctl daemon-reload
     log "Removida a chave ExecRestart de $UNIT (backup criado)."
+    NEED_RESTART=1
   fi
   if [ -f "$UNIT" ] && [ -x "$(readlink -f "$UNIT")" ]; then
     chmod 644 "$(readlink -f "$UNIT")"
     systemctl daemon-reload
     log "Removida a permissão de execução de $UNIT (agora 644)."
+    NEED_RESTART=1
   fi
 fi
 
@@ -225,7 +254,7 @@ NGX_CONF=$XUI/bin/nginx/conf/nginx.conf
 nginx_ver() { sudo -u xui "$NGX" -v 2>&1 || true; }
 if [ $NGINX_UPGRADE = 1 ] && [ -e "$NGX" ]; then
   log "nginx antes: $(nginx_ver)"
-  if nginx_ver | grep -q "nginx/$NGINX_VER"; then
+  if nginx_ver | grep -Eq "nginx/${NGINX_VER//./\\.}([^0-9]|$)"; then
     log "nginx já é $NGINX_VER."
   else
     # mktemp -d cria o diretório com 700 (root); o usuário xui precisa atravessá-lo
@@ -246,6 +275,7 @@ if [ $NGINX_UPGRADE = 1 ] && [ -e "$NGX" ]; then
     mv -f "$NGX" "$(dirname "$NGX")/nginx_bk"
     mv "$TMP/nginx_$NGINX_VER" "$NGX"
     log "nginx trocado. Agora: $(nginx_ver) (backup: $(dirname "$NGX")/nginx_bk)"
+    NEED_RESTART=1
     if [ $RESTART = 0 ]; then
       warn "xuione não será reiniciado (--no-restart): o nginx em execução continua o antigo até o próximo start."
     fi
@@ -267,6 +297,7 @@ if [ $CPU_AFFINITY = 1 ] && [ -f "$NGX_CONF" ]; then
     chmod "$mode" "$NGX_CONF"; chown xui:xui "$NGX_CONF"
     if sudo -u xui "$NGX" -t -c "$NGX_CONF" >/dev/null 2>&1; then
       log "worker_cpu_affinity auto adicionado em $NGX_CONF (nginx -t OK, backup: $NGX_BK)."
+      NEED_RESTART=1
       # Se não for reiniciar o XUI, recarrega o nginx agora
       if [ $RESTART = 0 ] && pgrep -u xui -f 'nginx: master' >/dev/null; then
         sudo -u xui "$NGX" -s reload && log "nginx recarregado."
@@ -279,13 +310,10 @@ if [ $CPU_AFFINITY = 1 ] && [ -f "$NGX_CONF" ]; then
   fi
 fi
 
-# 8) Reinício
-if [ $RESTART = 1 ] && systemctl list-unit-files xuione.service >/dev/null 2>&1; then
-  log "Reiniciando xuione (daemon-reload + stop + start)..."
-  systemctl daemon-reload
-  systemctl stop xuione || true
-  sleep 2
-  systemctl start xuione
+# 8) Sobe o xuione. Reinicia só se esta execução mudou algo que o processo em
+#    memória ainda não tem (libs, nginx, service, affinity). Se já está no ar e
+#    nada mudou, não mexe.
+xui_wait() {
   for i in $(seq 1 20); do pgrep -u xui -f 'php-fpm: master' >/dev/null && break; sleep 1; done
   if pgrep -u xui -f 'php-fpm: master' >/dev/null; then
     log "XUI ativo: $(systemctl is-active xuione), php-fpm rodando."
@@ -293,28 +321,140 @@ if [ $RESTART = 1 ] && systemctl list-unit-files xuione.service >/dev/null 2>&1;
     warn "php-fpm não subiu. Veja: journalctl -u xuione -n 50 --no-pager"
     exit 1
   fi
+}
+if [ $RESTART = 1 ] && systemctl list-unit-files xuione.service >/dev/null 2>&1; then
+  if [ $NEED_RESTART = 1 ]; then
+    log "Reiniciando xuione (daemon-reload + stop + start)..."
+    systemctl daemon-reload
+    systemctl stop xuione || true
+    sleep 2
+    systemctl start xuione
+    xui_wait
+  elif ! systemctl is-active --quiet xuione; then
+    log "xuione parado — iniciando."
+    systemctl start xuione
+    xui_wait
+  else
+    log "Nada novo nesta execução. xuione já está ativo."
+  fi
 fi
 
 # 9) heartbeat.php do balanceador em /home/xui/www/
+#    Só grava de novo se o arquivo não existir ou se HEARTBEAT_PROTOCOL_VERSION
+#    for diferente da do GitHub. O download serve para ler a versão remota.
 HB_URL=https://raw.githubusercontent.com/playfast-server/installbalance/refs/heads/main/heartbeat.php
 HB=$XUI/www/heartbeat.php
-log "Baixando heartbeat.php para $XUI/www/..."
+hb_ver() { sed -n "s/^const HEARTBEAT_PROTOCOL_VERSION = '\\([^']*\\)';/\\1/p" "$1"; }
 mkdir -p "$XUI/www"
+local_ver=""
+[ -f "$HB" ] && local_ver=$(hb_ver "$HB")
 curl -fsS --max-time 60 -o "$TMP/heartbeat.php" "$HB_URL" \
   || die "Falha ao baixar heartbeat.php de $HB_URL"
 grep -q '^<?' "$TMP/heartbeat.php" \
   || die "O download de heartbeat.php não parece PHP. Arquivo atual mantido."
-mv -f "$TMP/heartbeat.php" "$HB"
-chown xui:xui "$HB"
-chmod 644 "$HB"
-log "heartbeat.php em $HB (xui:xui, 644)."
+remote_ver=$(hb_ver "$TMP/heartbeat.php")
+if [ -f "$HB" ] && [ -n "$local_ver" ] && [ "$local_ver" = "$remote_ver" ]; then
+  log "heartbeat.php já está na versão $local_ver (igual ao GitHub)."
+elif [ -f "$HB" ] && cmp -s "$HB" "$TMP/heartbeat.php"; then
+  log "heartbeat.php já é igual ao do GitHub."
+else
+  mv -f "$TMP/heartbeat.php" "$HB"
+  chown xui:xui "$HB"
+  chmod 644 "$HB"
+  log "heartbeat.php atualizado para ${remote_ver:-desconhecida} em $HB (xui:xui, 644)."
+fi
 
-# 10) PATH do root: ~/.local/bin (idempotente — não duplica a linha)
+# 10) logrotate do php-fpm.log. copytruncate não precisa de sinal no PHP-FPM,
+#     então não entra no NEED_RESTART. Só grava se o arquivo ainda não for este.
+LR=/etc/logrotate.d/xui-php-fpm
+LR_BODY="$XUI/bin/php/var/log/php-fpm.log {
+  daily
+  rotate 3
+  compress
+  missingok
+  notifempty
+  copytruncate
+}
+"
+if [ -f "$LR" ] && [ "$(cat "$LR")" = "$LR_BODY" ]; then
+  log "logrotate do php-fpm já configurado em $LR."
+else
+  printf '%s' "$LR_BODY" > "$LR"
+  chmod 644 "$LR"
+  log "logrotate do php-fpm gravado em $LR."
+fi
+
+# 11) fail2ban só no SSH. Não altera o sshd nem o login de root.
+#     O host do MySQL é o "hostname" do config.ini DESTA máquina. Esse IP
+#     entra no ignoreip para nunca ser banido. Não reinicia o xuione.
+XUI_CFG=$XUI/config/config.ini
+[ -f "$XUI_CFG" ] || die "config.ini do XUI não encontrado em $XUI_CFG"
+MYSQL_HOST=$(sed -n 's/^[[:space:]]*hostname[[:space:]]*=[[:space:]]*//p' "$XUI_CFG" | head -n 1 | tr -d "[:space:]\"'")
+[ -n "$MYSQL_HOST" ] || die "hostname vazio em $XUI_CFG — fail2ban não foi ativado."
+MYSQL_IP=""
+case "$MYSQL_HOST" in
+  localhost|127.0.0.1|::1) ;;
+  *.*.*.*)
+    if [[ "$MYSQL_HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      MYSQL_IP=$MYSQL_HOST
+    fi
+    ;;
+esac
+if [ -z "$MYSQL_IP" ] && [ "$MYSQL_HOST" != "localhost" ] && [ "$MYSQL_HOST" != "127.0.0.1" ] && [ "$MYSQL_HOST" != "::1" ]; then
+  MYSQL_IP=$(getent ahostsv4 "$MYSQL_HOST" | awk '{print $1; exit}')
+  [ -n "$MYSQL_IP" ] || die "Não resolvi o MySQL '$MYSQL_HOST' desta máquina. Fail2ban não foi ativado."
+fi
+if [ -n "$MYSQL_IP" ] && [ "$MYSQL_IP" != "127.0.0.1" ]; then
+  F2B_IGNORE="127.0.0.1/8 $MYSQL_IP"
+  log "MySQL desta máquina: $MYSQL_HOST -> $MYSQL_IP (não será banido)."
+else
+  F2B_IGNORE="127.0.0.1/8"
+  log "MySQL desta máquina é local ($MYSQL_HOST). ignoreip fica em 127.0.0.1/8."
+fi
+F2B_JAIL=/etc/fail2ban/jail.d/sshd.local
+F2B_BODY="[sshd]
+enabled = true
+maxretry = 5
+bantime = 1h
+ignoreip = $F2B_IGNORE
+"
+if pkg_installed fail2ban; then
+  log "fail2ban já instalado."
+else
+  log "Instalando fail2ban..."
+  apt-get update -qq || warn "apt-get update falhou, continuando."
+  apt-get install -y -qq fail2ban >/dev/null || die "Falha ao instalar fail2ban"
+fi
+f2b_changed=0
+if [ -f "$F2B_JAIL" ] && [ "$(cat "$F2B_JAIL")" = "$F2B_BODY" ]; then
+  log "Jail sshd já configurada. ignoreip = $F2B_IGNORE"
+else
+  mkdir -p /etc/fail2ban/jail.d
+  printf '%s' "$F2B_BODY" > "$F2B_JAIL"
+  chmod 644 "$F2B_JAIL"
+  f2b_changed=1
+  log "Jail sshd gravada em $F2B_JAIL. ignoreip = $F2B_IGNORE"
+fi
+if [ $f2b_changed = 1 ] || ! systemctl is-active --quiet fail2ban; then
+  systemctl enable --now fail2ban
+  fail2ban-client reload >/dev/null 2>&1 || true
+fi
+if fail2ban-client status sshd >/dev/null 2>&1; then
+  log "fail2ban sshd ativo. $(fail2ban-client get sshd ignoreip | tr '\n' ' ')"
+else
+  warn "A jail sshd não respondeu. Veja: fail2ban-client status sshd"
+fi
+
+# 12) PATH do root: ~/.local/bin (idempotente — não duplica a linha)
 LINE='export PATH="$HOME/.local/bin:$PATH"'
-touch ~/.bashrc
-grep -qxF "$LINE" ~/.bashrc || echo "$LINE" >> ~/.bashrc
+[ -f ~/.bashrc ] || touch ~/.bashrc
 # Não fazer "source ~/.bashrc" aqui: com "set -u" o .bashrc aborta (PS1 indefinida) e,
 # de qualquer forma, não altera o shell que chamou o script. Vale no próximo login.
-log "PATH em ~/.bashrc: $LINE"
+if grep -qxF "$LINE" ~/.bashrc; then
+  log "PATH já presente em ~/.bashrc."
+else
+  echo "$LINE" >> ~/.bashrc
+  log "PATH adicionado em ~/.bashrc."
+fi
 
 log "Concluído."
