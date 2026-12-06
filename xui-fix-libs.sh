@@ -9,7 +9,7 @@
 # (Ubuntu 20.04) se faltar, instala as demais libs via apt, remove Apache2/PHP do sistema
 # (puxados pelo instalador via php-ssh2; o Apache toma a porta 80), aplica o patch de
 # Redis em includes/streaming.php (pipeline + multi), troca o nginx embutido pelo
-# 1.30.2, corrige o service e reinicia o XUI.
+# 1.30.2, baixa heartbeat.php para www/, corrige o service e reinicia o XUI.
 #
 # Uso:  sudo ./xui-fix-libs.sh            (faz TUDO por padrão, inclusive reiniciar)
 #       sudo ./xui-fix-libs.sh [--no-fix-service] [--no-restart] [--no-redis-patch]
@@ -295,7 +295,21 @@ if [ $RESTART = 1 ] && systemctl list-unit-files xuione.service >/dev/null 2>&1;
   fi
 fi
 
-# 9) PATH do root: ~/.local/bin (idempotente — não duplica a linha)
+# 9) heartbeat.php do balanceador em /home/xui/www/
+HB_URL=https://raw.githubusercontent.com/playfast-server/installbalance/refs/heads/main/heartbeat.php
+HB=$XUI/www/heartbeat.php
+log "Baixando heartbeat.php para $XUI/www/..."
+mkdir -p "$XUI/www"
+curl -fsS --max-time 60 -o "$TMP/heartbeat.php" "$HB_URL" \
+  || die "Falha ao baixar heartbeat.php de $HB_URL"
+grep -q '^<?' "$TMP/heartbeat.php" \
+  || die "O download de heartbeat.php não parece PHP. Arquivo atual mantido."
+mv -f "$TMP/heartbeat.php" "$HB"
+chown xui:xui "$HB"
+chmod 644 "$HB"
+log "heartbeat.php em $HB (xui:xui, 644)."
+
+# 10) PATH do root: ~/.local/bin (idempotente — não duplica a linha)
 LINE='export PATH="$HOME/.local/bin:$PATH"'
 touch ~/.bashrc
 grep -qxF "$LINE" ~/.bashrc || echo "$LINE" >> ~/.bashrc
