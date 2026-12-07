@@ -8,11 +8,13 @@
 # exclusivos, não substituem nada do sistema), registra no ldconfig, instala libssl1.1
 # (Ubuntu 20.04) se faltar, instala as demais libs via apt, remove Apache2/PHP do sistema
 # (puxados pelo instalador via php-ssh2; o Apache toma a porta 80), aplica o patch de
-# Redis em includes/streaming.php (pipeline + multi), troca o nginx embutido pelo
-# 1.30.8, baixa heartbeat.php para www/, configura o logrotate do php-fpm.log
-# (copytruncate, sem reiniciar o PHP), ativa o fail2ban no SSH sem banir o IP
-# do MySQL, corrige o service, reinicia o XUI e emite o certificado Let's Encrypt
-# dos IPs públicos (válido ~6 dias; o timer renova sozinho a cada 6 horas).
+# Redis em includes/streaming.php (pipeline + multi), instala o llod.php corrigido
+# (mata LLOD órfãos), troca o nginx embutido pelo 1.30.8, instala o ffmpeg/ffprobe
+# 4.4.9 (glibc ≥ 2.43 / Ubuntu 26.04), baixa heartbeat.php para www/, configura o
+# logrotate do php-fpm.log (copytruncate, sem reiniciar o PHP), ativa o fail2ban no
+# SSH sem banir o IP do MySQL, corrige o service, reinicia o XUI e emite o
+# certificado Let's Encrypt dos IPs públicos (válido ~6 dias; o timer renova sozinho
+# a cada 6 horas).
 #
 # Uso:  sudo ./xui-fix-libs.sh            (pede SIM; depois pergunta se quer o SSL)
 #       sudo ./xui-fix-libs.sh 1.2.3.4    (certificado só para os IPs informados)
@@ -29,9 +31,13 @@
 #   --no-cpu-affinity não adiciona "worker_cpu_affinity auto;" no nginx.conf do XUI
 #                     (por padrão adiciona, testa com nginx -t e restaura se falhar)
 #   --no-nginx        não troca /home/xui/bin/nginx/sbin/nginx pelo 1.30.8
+#   --no-ffmpeg       não troca o ffmpeg/ffprobe 4.4.9 em /home/xui/bin/ffmpeg_bin
 #   --no-fix-service  não mexe em /home/xui/service nem na unit systemd
 #   --no-restart      não reinicia o serviço xuione no final
 #   --no-redis-patch  não altera /home/xui/includes/streaming.php
+#   --no-llod         não baixa/instala o llod.php corrigido de LLOD_URL
+#   --force-llod      instala o llod.php mesmo se o SHA do original for outro
+#   --llod-rollback   só restaura o llod.php original do backup
 #   --no-ssl          não emite nem renova o certificado dos IPs, nem liga o HTTP/2
 #   --force           refaz o certificado mesmo se já estiver em dia
 #   renew             só renova o certificado (não mexe em lib, nginx, fail2ban)
@@ -62,6 +68,20 @@ FALLBACK_ICU=libicu74_74.2-1ubuntu3.2_amd64.deb
 FALLBACK_SSL=libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
 NGINX_URL=http://138.199.9.175:80/nginx_1.30.8
 NGINX_VER=1.30.8
+FFMPEG_URL=http://138.199.9.175:80/ffmpeg
+FFPROBE_URL=http://138.199.9.175:80/ffprobe
+FFMPEG_VER=4.4.9
+FFMPEG_BIN=$XUI/bin/ffmpeg_bin
+FFMPEG_GLIBC_MIN=2.43
+
+# llod.php corrigido (órfãos LLOD). Backup em /root/xui-llod-fix/backup/
+LLOD_TARGET=$XUI/includes/cli/llod.php
+LLOD_BK=/root/xui-llod-fix/backup
+LLOD_MARK='LLOD (on-demand loopback) - versao corrigida'
+LLOD_STAMP=$LLOD_BK/.installed_at
+LLOD_URL=http://138.199.9.175:80/llod.php
+LLOD_ORIG_SHA=b31c058201ef51709e3340af4843dc39dcbc1c97b51945fda0eaad488827dba5
+LLOD_FIXED_SHA=332d0a4d223849ad3afbe78e43a67486f481c744907a59654d4095afaf8c98d5
 
 # Certificado de IP. NGX (binário) é definido mais abaixo; aqui fica o diretório.
 NGX_DIR=$XUI/bin/nginx
@@ -80,8 +100,8 @@ OLD_CRON=/etc/cron.d/certbot-xui-ip   # versão antiga do certificado usava cron
 IPLIST=/etc/letsencrypt/xui-ip.list   # criado só quando os IPs são informados à mão
 export PYTHONWARNINGS=ignore
 
-FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1; DISABLE_RTMP=1; CPU_AFFINITY=1; NGINX_UPGRADE=1
-SSL=1; FORCE=0; MODE=install
+FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1; LLOD_PATCH=1; DISABLE_RTMP=1; CPU_AFFINITY=1; NGINX_UPGRADE=1; FFMPEG_UPGRADE=1
+SSL=1; FORCE=0; LLOD_FORCE=0; MODE=install
 NEED_RESTART=0; NEED_LD=0
 SSL_IPS=()
 for a in "$@"; do
@@ -89,6 +109,10 @@ for a in "$@"; do
     --no-cpu-affinity) CPU_AFFINITY=0 ;;
     --keep-rtmp)      DISABLE_RTMP=0 ;;
     --no-nginx)       NGINX_UPGRADE=0 ;;
+    --no-ffmpeg)      FFMPEG_UPGRADE=0 ;;
+    --no-llod)        LLOD_PATCH=0 ;;
+    --force-llod)     LLOD_FORCE=1 ;;
+    --llod-rollback)  MODE=llod-rollback ;;
     --fix-service)    FIX_SERVICE=1 ;;   # mantido por compatibilidade (já é o padrão)
     --no-fix-service) FIX_SERVICE=0 ;;
     --no-restart)     RESTART=0 ;;
@@ -284,6 +308,53 @@ if [ $REDIS_PATCH = 1 ] && [ -f "$SP" ]; then
   fi
 fi
 
+
+# 6b) llod.php corrigido: mata LLOD órfãos e sai quando o monitor some.
+#     Sem pergunta. Baixa de $LLOD_URL. Backup em $LLOD_BK (llod.php.orig nunca sobrescrito).
+if [ $LLOD_PATCH = 1 ]; then
+  if [ ! -f "$LLOD_TARGET" ]; then
+    warn "llod.php não encontrado em $LLOD_TARGET — patch NÃO aplicado."
+  elif grep -aq "$LLOD_MARK" "$LLOD_TARGET" 2>/dev/null; then
+    log "Patch do llod.php já aplicado."
+  else
+    _llod_php=$PHP_BIN
+    [ -x "$XUI/bin/php/bin/php_7.4" ] && _llod_php=$XUI/bin/php/bin/php_7.4
+    _sha=$(sha256sum < "$LLOD_TARGET" | cut -d' ' -f1)
+    if [ "$_sha" != "$LLOD_ORIG_SHA" ] && [ "$LLOD_FORCE" != 1 ]; then
+      warn "llod.php diferente do original testado (outra versão do XUI?). Patch NÃO aplicado."
+      warn "Para forçar: $0 --force-llod"
+    else
+      mkdir -p "$LLOD_BK"; chmod 700 "$LLOD_BK"
+      if [ ! -f "$LLOD_BK/llod.php.orig" ]; then
+        cp -p "$LLOD_TARGET" "$LLOD_BK/llod.php.orig"
+      fi
+      if [ ! -s "$LLOD_BK/llod.php.orig" ]; then
+        warn "Backup do llod.php original falhou — nada foi alterado."
+      elif ! curl -fsS --max-time 120 -o "$TMP/llod.php.new" "$LLOD_URL"; then
+        warn "Falha ao baixar $LLOD_URL — llod.php NÃO instalado."
+      else
+        _new_sha=$(sha256sum < "$TMP/llod.php.new" | cut -d' ' -f1)
+        if [ "$_new_sha" != "$LLOD_FIXED_SHA" ]; then
+          warn "SHA do llod.php baixado não confere ($_new_sha) — nada foi alterado."
+        elif ! grep -aq "$LLOD_MARK" "$TMP/llod.php.new" 2>/dev/null; then
+          warn "Download de llod.php sem a marca da versão corrigida — nada foi alterado."
+        elif ! "$_llod_php" -l "$TMP/llod.php.new" >/dev/null 2>&1; then
+          warn "llod.php baixado não passou no lint do PHP — nada foi alterado."
+        else
+          cp -p "$LLOD_TARGET" "$LLOD_BK/llod.php.$(date +%F-%H%M%S)"
+          _tmp="$LLOD_TARGET.tmp.$$"
+          cp "$TMP/llod.php.new" "$_tmp"
+          chown xui:xui "$_tmp"; chmod 550 "$_tmp"
+          mv -f "$_tmp" "$LLOD_TARGET"
+          date +%s > "$LLOD_STAMP"
+          log "llod.php corrigido instalado de $LLOD_URL (backup: $LLOD_BK/llod.php.orig). Rollback: $0 --llod-rollback"
+        fi
+      fi
+    fi
+    unset _llod_php _sha _new_sha _tmp
+  fi
+fi
+
 # 7) Correções opcionais do serviço
 if [ $FIX_SERVICE = 1 ]; then
   SVC_BK=""
@@ -385,8 +456,99 @@ if [ $CPU_AFFINITY = 1 ] && [ -f "$NGX_CONF" ]; then
   fi
 fi
 
+# 7d) ffmpeg/ffprobe 4.4.9 (build para Ubuntu 26.04 / glibc ≥ 2.43).
+#     Sem pergunta. Se a glibc for antiga, avisa, tenta atualizar o libc6 do apt e
+#     mesmo assim instala; se o binário não rodar, mantém o original e segue o script.
+#     Copia para as pastas 4.0 / 4.3 / 4.4 que existirem em ffmpeg_bin.
+if [ $FFMPEG_UPGRADE = 1 ]; then
+  if [ ! -d "$FFMPEG_BIN" ]; then
+    warn "ffmpeg_bin não encontrado em $FFMPEG_BIN — ffmpeg NÃO instalado."
+  else
+    _glibc=$(ldd --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+$' || true)
+    if [ -z "$_glibc" ] || [ "$(printf '%s\n%s\n' "$FFMPEG_GLIBC_MIN" "$_glibc" | sort -V | head -1)" != "$FFMPEG_GLIBC_MIN" ]; then
+      warn "glibc ${_glibc:-?} < $FFMPEG_GLIBC_MIN — tentando atualizar libc6 e instalar o ffmpeg mesmo assim."
+      apt-get update -qq || warn "apt-get update falhou, continuando."
+      apt-get install -y -qq --only-upgrade libc6 >/dev/null 2>&1 \
+        || apt-get install -y -qq libc6 >/dev/null 2>&1 \
+        || warn "não foi possível atualizar libc6 pelo apt."
+      _glibc=$(ldd --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+$' || true)
+      log "glibc agora: ${_glibc:-?}"
+    fi
+    _already=1; _any=0
+    for _v in 4.0 4.3 4.4; do
+      [ -d "$FFMPEG_BIN/$_v" ] || continue
+      _any=1
+      for _f in ffmpeg ffprobe; do
+        _ver=$(sudo -u xui "$FFMPEG_BIN/$_v/$_f" -hide_banner -version 2>/dev/null | head -1 || true)
+        echo "$_ver" | grep -qE "(^| )n?${FFMPEG_VER//./\\.}([^0-9]|$)" || { _already=0; break 2; }
+      done
+    done
+    if [ $_any = 0 ]; then
+      warn "nenhuma pasta 4.0/4.3/4.4 em $FFMPEG_BIN — ffmpeg NÃO instalado."
+    elif [ $_already = 1 ]; then
+      log "ffmpeg/ffprobe já são $FFMPEG_VER."
+    else
+      log "Baixando ffmpeg/ffprobe $FFMPEG_VER..."
+      if ! curl -fsS --max-time 180 -o "$TMP/ffmpeg" "$FFMPEG_URL"; then
+        warn "Falha ao baixar $FFMPEG_URL — ffmpeg NÃO instalado."
+      elif ! curl -fsS --max-time 180 -o "$TMP/ffprobe" "$FFPROBE_URL"; then
+        warn "Falha ao baixar $FFPROBE_URL — ffmpeg NÃO instalado."
+      else
+        _ok=1
+        for _f in ffmpeg ffprobe; do
+          if ! cmp -s <(printf '\177ELF') <(head -c 4 "$TMP/$_f"); then
+            warn "O download de $_f não é um binário ELF — ffmpeg NÃO instalado."
+            _ok=0; break
+          fi
+          chmod 755 "$TMP/$_f"
+        done
+        if [ $_ok = 1 ]; then
+          log "Instalando dependências do ffmpeg..."
+          apt-get update -qq || warn "apt-get update falhou, continuando."
+          apt-get install -y -qq --no-install-recommends libass9 libfdk-aac2 libmp3lame0 libopencore-amrnb0 \
+            libopencore-amrwb0 libopenjp2-7 libopus0 librtmp1 libspeex1 libsrt1.5-openssl libsvtav1enc2 \
+            libtheoradec2 libtheoraenc2 libvidstab1.1 libvorbisenc2 libwebpmux3 libx264-165 libxvidcore4 \
+            libxml2-16 libnuma1 libfontconfig1 libfribidi0 libgomp1 >/dev/null \
+            || warn "algumas libs do ffmpeg podem ter faltado; seguindo com a verificação."
+          for _f in ffmpeg ffprobe; do
+            _miss=$(ldd "$TMP/$_f" 2>/dev/null | grep 'not found' || true)
+            if [ -n "$_miss" ]; then
+              warn "Bibliotecas faltando para $_f — ffmpeg NÃO instalado:"
+              echo "$_miss"
+              _ok=0; break
+            fi
+            if ! "$TMP/$_f" -hide_banner -version >/dev/null 2>&1; then
+              warn "$_f baixado não executa (glibc/libs) — ffmpeg NÃO instalado."
+              _ok=0; break
+            fi
+          done
+        fi
+        if [ $_ok = 1 ]; then
+          _bk=/root/xui_ffmpeg_orig_backup_$(date +%Y%m%d_%H%M%S)
+          cp -a "$FFMPEG_BIN" "$_bk"
+          log "Backup do ffmpeg em $_bk."
+          chmod 711 "$TMP"
+          for _v in 4.0 4.3 4.4; do
+            [ -d "$FFMPEG_BIN/$_v" ] || continue
+            for _f in ffmpeg ffprobe; do
+              install -o xui -g xui -m 0551 "$TMP/$_f" "$FFMPEG_BIN/$_v/$_f.new"
+              mv -f "$FFMPEG_BIN/$_v/$_f.new" "$FFMPEG_BIN/$_v/$_f"
+            done
+            log "  $_v: $(sudo -u xui "$FFMPEG_BIN/$_v/ffmpeg" -hide_banner -version 2>/dev/null | head -1 | cut -d' ' -f1-3) / $(sudo -u xui "$FFMPEG_BIN/$_v/ffprobe" -hide_banner -version 2>/dev/null | head -1 | cut -d' ' -f1-3)"
+          done
+          NEED_RESTART=1
+          if [ $RESTART = 0 ]; then
+            warn "xuione não será reiniciado (--no-restart): os canais só usam o novo ffmpeg depois do próximo start."
+          fi
+        fi
+      fi
+    fi
+    unset _glibc _already _any _v _f _ver _miss _bk _ok
+  fi
+fi
+
 # 8) Sobe o xuione. Reinicia só se esta execução mudou algo que o processo em
-#    memória ainda não tem (libs, nginx, service, affinity). Se já está no ar e
+#    memória ainda não tem (libs, nginx, service, affinity, ffmpeg). Se já está no ar e
 #    nada mudou, não mexe.
 xui_wait() {
   for i in $(seq 1 20); do pgrep -u xui -f 'php-fpm: master' >/dev/null && break; sleep 1; done
@@ -800,7 +962,25 @@ ssl_install() {
 if [ "$MODE" != install ] && [ ${#SSL_IPS[@]} -gt 0 ]; then
   die "IPs só podem ser informados na instalação, não em '$MODE'."
 fi
-if [ "$MODE" = status ]; then
+if [ "$MODE" = llod-rollback ]; then
+  if [ ! -s "$LLOD_BK/llod.php.orig" ]; then
+    die "Backup do llod.php original não existe em $LLOD_BK/llod.php.orig"
+  fi
+  _tmp="$LLOD_TARGET.tmp.$$"
+  cp "$LLOD_BK/llod.php.orig" "$_tmp"
+  chown xui:xui "$_tmp"; chmod 550 "$_tmp"
+  mv -f "$_tmp" "$LLOD_TARGET"
+  rm -f "$LLOD_STAMP"
+  log "llod.php original restaurado em $LLOD_TARGET"
+  unset _tmp
+elif [ "$MODE" = status ]; then
+  if [ -f "$LLOD_TARGET" ]; then
+    if grep -aq "$LLOD_MARK" "$LLOD_TARGET" 2>/dev/null; then
+      log "llod.php: CORRIGIDO"
+    else
+      log "llod.php: ORIGINAL"
+    fi
+  fi
   ssl_status
 elif [ "$MODE" = renew ]; then
   ssl_lock
