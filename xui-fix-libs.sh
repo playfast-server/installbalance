@@ -9,12 +9,18 @@
 # (Ubuntu 20.04) se faltar, instala as demais libs via apt, remove Apache2/PHP do sistema
 # (puxados pelo instalador via php-ssh2; o Apache toma a porta 80), aplica o patch de
 # Redis em includes/streaming.php (pipeline + multi), troca o nginx embutido pelo
-# 1.30.2, baixa heartbeat.php para www/, configura o logrotate do php-fpm.log
+# 1.30.8, baixa heartbeat.php para www/, configura o logrotate do php-fpm.log
 # (copytruncate, sem reiniciar o PHP), ativa o fail2ban no SSH sem banir o IP
-# do MySQL, corrige o service e reinicia o XUI.
+# do MySQL, corrige o service, reinicia o XUI e emite o certificado Let's Encrypt
+# dos IPs públicos (válido ~6 dias; o timer renova sozinho a cada 6 horas).
 #
-# Uso:  sudo ./xui-fix-libs.sh            (faz o que falta, inclusive reiniciar se mudou algo)
-#       sudo ./xui-fix-libs.sh [--no-fix-service] [--no-restart] [--no-redis-patch]
+# Uso:  sudo ./xui-fix-libs.sh            (pede SIM; depois pergunta se quer o SSL)
+#       sudo ./xui-fix-libs.sh 1.2.3.4    (certificado só para os IPs informados)
+#       sudo ./xui-fix-libs.sh renew      (só o certificado: é o que o timer chama)
+#       sudo ./xui-fix-libs.sh status
+#   Na instalação pergunta duas vezes (só Digite SIM conta como sim):
+#     1) continuar com libs/nginx/fail2ban/etc.
+#     2) instalar o certificado Let's Encrypt dos IPs (pula se --no-ssl).
 #   (padrão)          corrige os "[ ... ]]" de /home/xui/service, comenta a linha que
 #                     inicia o nginx_rtmp, remove a chave inválida ExecRestart da unit
 #                     systemd e tira a permissão de execução da unit. No final reinicia
@@ -22,10 +28,22 @@
 #   --keep-rtmp       não comenta a linha do nginx_rtmp
 #   --no-cpu-affinity não adiciona "worker_cpu_affinity auto;" no nginx.conf do XUI
 #                     (por padrão adiciona, testa com nginx -t e restaura se falhar)
-#   --no-nginx        não troca /home/xui/bin/nginx/sbin/nginx pelo 1.30.2
+#   --no-nginx        não troca /home/xui/bin/nginx/sbin/nginx pelo 1.30.8
 #   --no-fix-service  não mexe em /home/xui/service nem na unit systemd
 #   --no-restart      não reinicia o serviço xuione no final
 #   --no-redis-patch  não altera /home/xui/includes/streaming.php
+#   --no-ssl          não emite nem renova o certificado dos IPs, nem liga o HTTP/2
+#   --force           refaz o certificado mesmo se já estiver em dia
+#   renew             só renova o certificado (não mexe em lib, nginx, fail2ban)
+#   status            mostra o certificado atual e testa cada IP
+#   1.2.3.4 ...       certificado só para esses IPs, gravados em
+#                     /etc/letsencrypt/xui-ip.list (sem IPs, usa todos os públicos)
+#
+# O certificado exige porta 80 aberta em cada IP, nginx do XUI no ar e Python 3.10+
+# (venv em /opt/certbot-ip) ou, em Ubuntu mais antigo, certbot via snap. Também liga
+# "http2 on;" no custom.conf se o binário for 1.25.1+ com http_v2. Não troca o nginx
+# por conta do SSL — a troca pelo 1.30.8 continua sendo o passo do --no-nginx.
+# LE_EMAIL, se estiver no ambiente, é o e-mail da conta Let's Encrypt.
 #
 # Idempotente: a segunda execução só faz o que ainda falta.
 
@@ -42,11 +60,30 @@ ARCHIVE=http://archive.ubuntu.com/ubuntu/pool/main
 FALLBACK_LIBXML2=libxml2_2.9.14+dfsg-1.3ubuntu3.10_amd64.deb
 FALLBACK_ICU=libicu74_74.2-1ubuntu3.2_amd64.deb
 FALLBACK_SSL=libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
-NGINX_URL=http://138.199.9.175:80/nginx_1.30.2
-NGINX_VER=1.30.2
+NGINX_URL=http://138.199.9.175:80/nginx_1.30.8
+NGINX_VER=1.30.8
+
+# Certificado de IP. NGX (binário) é definido mais abaixo; aqui fica o diretório.
+NGX_DIR=$XUI/bin/nginx
+CONF=$NGX_DIR/conf
+WEBROOT=$XUI/www
+VENV=/opt/certbot-ip
+CERTBOT=
+LOCK=/run/xui-ssl-ip.lock
+CERT_NAME=xui-ip
+LIVE=/etc/letsencrypt/live/$CERT_NAME
+HOOK=/etc/letsencrypt/renewal-hooks/deploy/xui-nginx.sh
+SELF=/usr/local/sbin/xui-ssl-ip
+SERVICE=xui-ssl-ip
+UNIT_DIR=/etc/systemd/system
+OLD_CRON=/etc/cron.d/certbot-xui-ip   # versão antiga do certificado usava cron
+IPLIST=/etc/letsencrypt/xui-ip.list   # criado só quando os IPs são informados à mão
+export PYTHONWARNINGS=ignore
 
 FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1; DISABLE_RTMP=1; CPU_AFFINITY=1; NGINX_UPGRADE=1
+SSL=1; FORCE=0; MODE=install
 NEED_RESTART=0; NEED_LD=0
+SSL_IPS=()
 for a in "$@"; do
   case $a in
     --no-cpu-affinity) CPU_AFFINITY=0 ;;
@@ -56,18 +93,56 @@ for a in "$@"; do
     --no-fix-service) FIX_SERVICE=0 ;;
     --no-restart)     RESTART=0 ;;
     --no-redis-patch) REDIS_PATCH=0 ;;
+    --no-ssl)         SSL=0 ;;
+    --force)          FORCE=1 ;;
+    install)          MODE=install ;;
+    renew)            MODE=renew ;;
+    status)           MODE=status ;;
     -h|--help) sed -n '2,/^# Idempotente/p' "$0"; exit 0 ;;
-    *) echo "Opção desconhecida: $a"; exit 1 ;;
+    *)
+      if [[ "$a" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        SSL_IPS+=("$a")
+      else
+        echo "Opção desconhecida: $a"; exit 1
+      fi
+      ;;
   esac
 done
 
 log()  { echo -e "\e[1;32m[+]\e[0m $*"; }
 warn() { echo -e "\e[1;33m[!]\e[0m $*"; }
-die()  { echo -e "\e[1;31m[x]\e[0m $*"; exit 1; }
+die()  { echo -e "\e[1;31m[x]\e[0m $*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "Rode como root."
 [ "$(dpkg --print-architecture)" = amd64 ] || die "Somente amd64 é suportado."
 [ -x "$PHP_BIN" ] || die "PHP do XUI não encontrado em $PHP_BIN (o XUI está instalado?)."
+
+# renew e status não entram aqui. O certificado fica no final do arquivo.
+if [ "$MODE" = install ]; then
+
+# Duas perguntas: 1) seguir com o script  2) colocar o SSL no final.
+# renew/status/timer não passam por aqui. Resposta válida: exatamente SIM.
+[ -r /dev/tty ] || die "Instalação precisa de terminal (perguntas SIM). Use: $0 renew|status"
+echo
+echo "Vai aplicar as correções do XUI (libs, nginx, fail2ban, etc.)."
+echo -n "Digite SIM para continuar: "
+read -r _ans </dev/tty || true
+[ "$_ans" = "SIM" ] || die "Cancelado (não digitou SIM)."
+if [ "$SSL" = 1 ]; then
+  echo
+  echo "Depois disso, instalar o certificado Let's Encrypt nos IPs públicos (e HTTP/2)?"
+  echo -n "Digite SIM para instalar o SSL: "
+  read -r _ans </dev/tty || true
+  if [ "$_ans" = "SIM" ]; then
+    log "SSL será instalado ao final."
+  else
+    SSL=0
+    log "SSL pulado (não digitou SIM)."
+  fi
+else
+  log "SSL desligado (--no-ssl)."
+fi
+unset _ans
 
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
@@ -245,7 +320,7 @@ if [ $FIX_SERVICE = 1 ]; then
   fi
 fi
 
-# 7b) Troca o nginx embutido pelo 1.30.2.
+# 7b) Troca o nginx embutido pelo 1.30.8.
 #     O binário antigo vira nginx_bk no mesmo diretório. O processo que já está no ar
 #     só passa a usar o novo no stop/start do final (ou no próximo start, com --no-restart).
 #     Obs.: o nginx do XUI dá segfault se rodado como root — sempre usar "sudo -u xui".
@@ -455,6 +530,285 @@ if grep -qxF "$LINE" ~/.bashrc; then
 else
   echo "$LINE" >> ~/.bashrc
   log "PATH adicionado em ~/.bashrc."
+fi
+
+fi   # fim da instalação; renew/status não passam daqui
+
+# 13) Certificado por último, para uma falha aqui não impedir o que já rodou acima.
+server_ips() {
+    ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 |
+        { grep -vE '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|169\.254\.|127\.)' || true; } |
+        sort -uV
+}
+
+wanted_ips() {
+    if [ -s "$IPLIST" ]; then sort -uV "$IPLIST"; else server_ips; fi
+}
+
+cert_ips() {
+    [ -f "$LIVE/cert.pem" ] || return 0
+    openssl x509 -in "$LIVE/cert.pem" -noout -ext subjectAltName 2>/dev/null |
+        { grep -oE 'IP Address:[0-9.]+' || true; } | cut -d: -f2 | sort -uV
+}
+
+has_ip_support() { [ -x "$1" ] && "$1" --help all 2>/dev/null | grep -q -- '--ip-address'; }
+
+find_certbot() {
+    local c
+    for c in "$VENV/bin/certbot" /snap/bin/certbot; do
+        if has_ip_support "$c"; then CERTBOT=$c; return 0; fi
+    done
+    return 1
+}
+
+install_certbot() {
+    find_certbot && return 0
+    if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
+        log "Instalando certbot com suporte a IP em $VENV ..."
+        if ! python3 -m venv "$VENV" >/dev/null 2>&1; then
+            DEBIAN_FRONTEND=noninteractive apt-get update -q >/dev/null
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -q python3-venv >/dev/null
+            rm -rf "$VENV"; python3 -m venv "$VENV"
+        fi
+        "$VENV/bin/pip" -q install -U pip certbot
+    else
+        log "Python do sistema é antigo ($(python3 --version 2>&1)); instalando certbot via snap ..."
+        if ! command -v snap >/dev/null 2>&1; then
+            DEBIAN_FRONTEND=noninteractive apt-get update -q >/dev/null
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -q snapd >/dev/null
+        fi
+        snap install --classic certbot >/dev/null
+    fi
+    find_certbot || die "não foi possível instalar um certbot com suporte a certificado de IP."
+}
+
+# stdout = só os IPs que responderam. Avisos vão para stderr (o chamador captura o stdout).
+check_ips() {
+    local dir=$WEBROOT/.well-known/acme-challenge tok ok=() ip
+    tok="xui-check-$$"
+    mkdir -p "$dir"; echo "$tok" > "$dir/$tok"; chown -R xui:xui "$WEBROOT/.well-known"
+    for ip in "$@"; do
+        if [ "$(curl -s -m 8 "http://$ip/.well-known/acme-challenge/$tok" 2>/dev/null)" = "$tok" ]; then
+            ok+=("$ip")
+        else
+            warn "$ip não responde na porta 80 pelo nginx do XUI; ficará fora do certificado." >&2
+        fi
+    done
+    rm -f "$dir/$tok"
+    [ ${#ok[@]} -gt 0 ] || die "nenhum IP respondeu na porta 80 pelo nginx do XUI."
+    [ ${#ok[@]} -le 100 ] || die "mais de 100 IPs; o limite por certificado é 100."
+    printf '%s\n' "${ok[@]}"
+}
+
+write_hook() {
+    mkdir -p "$(dirname "$HOOK")"
+    cat > "$HOOK" <<'EOF'
+#!/bin/bash
+# Gerado por xui-fix-libs.sh: copia o certificado de IP para o nginx do XUI,
+# recarrega o nginx e atualiza a Expiration Date no banco do XUI.
+set -e
+L=/etc/letsencrypt/live/xui-ip
+C=/home/xui/bin/nginx/conf
+[ -n "$RENEWED_LINEAGE" ] && [ "$RENEWED_LINEAGE" != "$L" ] && exit 0
+install -o xui -g xui -m 550 "$L/fullchain.pem" "$C/server.crt.new"
+install -o xui -g xui -m 550 "$L/privkey.pem"   "$C/server.key.new"
+mv -f "$C/server.crt.new" "$C/server.crt"
+mv -f "$C/server.key.new" "$C/server.key"
+runuser -u xui -- /home/xui/bin/nginx/sbin/nginx -t -q 2>/dev/null
+if pgrep -u xui -x nginx >/dev/null; then
+    runuser -u xui -- /home/xui/bin/nginx/sbin/nginx -s reload 2>/dev/null
+fi
+(cd /home/xui && runuser -u xui -- /home/xui/bin/php/bin/php /home/xui/crons/certbot.php >/dev/null 2>&1) || true
+EOF
+    chmod 755 "$HOOK"
+}
+
+fix_ssl_conf() {
+    local f=$CONF/ssl.conf proto
+    grep -qE "^ssl_certificate[[:space:]]+$CONF/server.crt;" "$f" 2>/dev/null && return 0
+    [ -f "$f.bak.orig" ] || cp -a "$f" "$f.bak.orig"
+    proto=$(grep -oE 'ssl_protocols[^;]*;' "$f" 2>/dev/null | head -1 || true)
+    [ -n "$proto" ] || proto='ssl_protocols TLSv1.2 TLSv1.3;'
+    printf 'ssl_certificate %s/server.crt;\nssl_certificate_key %s/server.key;\n%s\n' "$CONF" "$CONF" "$proto" > "$f"
+    chown xui:xui "$f"; chmod 550 "$f"
+    log "ssl.conf reescrito no formato do XUI (backup em ssl.conf.bak.orig)."
+}
+
+ngx_xui() { runuser -u xui -- "$NGX_DIR/sbin/nginx" "$@" 2> >(grep -v '"user" directive' >&2); }
+
+# Liga "http2 on;" no custom.conf. Retorna 0 só quando alterou o arquivo.
+enable_http2() {
+    local f=$CONF/custom.conf v ver
+    [ -f "$f" ] || { warn "custom.conf não encontrado — HTTP/2 não foi ligado."; return 1; }
+    grep -qE '^[[:space:]]*http2[[:space:]]+on;' "$f" 2>/dev/null && return 1
+    v=$(runuser -u xui -- "$NGX_DIR/sbin/nginx" -V 2>&1 || true)
+    ver=$(echo "$v" | grep -oE 'nginx/[0-9.]+' | head -1 | cut -d/ -f2)
+    if ! echo "$v" | grep -q -- '--with-http_v2_module' ||
+       [ "$(printf '%s\n' 1.25.1 "$ver" | sort -V | head -1)" != 1.25.1 ]; then
+        warn "o nginx deste servidor (versão ${ver:-desconhecida}) não suporta 'http2 on'; HTTP/2 não foi ligado. Troque o binário e rode de novo."
+        return 1
+    fi
+    [ -f "$f.bak.pre-http2" ] || cp -a "$f" "$f.bak.pre-http2" 2>/dev/null || true
+    printf '\n# HTTP/2 (adicionado por xui-fix-libs)\nhttp2 on;\n' >> "$f"
+    if ! ngx_xui -t -q >/dev/null 2>&1; then
+        cat "$f.bak.pre-http2" > "$f"
+        warn "o nginx recusou a configuração com 'http2 on'; alteração desfeita, HTTP/2 não foi ligado."
+        return 1
+    fi
+    log "HTTP/2 ligado em custom.conf (backup em custom.conf.bak.pre-http2)."
+    return 0
+}
+
+backup_selfsigned() {
+    local f
+    for f in server.crt server.key; do
+        [ -f "$CONF/$f.selfsigned.bak" ] || cp -a "$CONF/$f" "$CONF/$f.selfsigned.bak"
+    done
+}
+
+issue_cert() {   # issue_cert IP...
+    local args=() ip email=()
+    for ip in "$@"; do args+=(--ip-address "$ip"); done
+    if [ -n "${LE_EMAIL:-}" ]; then email=(-m "$LE_EMAIL"); else email=(--register-unsafely-without-email); fi
+    log "Solicitando certificado para $# IP(s) ..."
+    "$CERTBOT" certonly --webroot -w "$WEBROOT" --cert-name "$CERT_NAME" "${args[@]}" \
+        --preferred-profile shortlived --agree-tos "${email[@]}" \
+        --expand --renew-with-new-domains -n -q
+}
+
+setup_renewal() {
+    install -m 755 "$(readlink -f "$0")" "$SELF" 2>/dev/null \
+        || warn "não consegui copiar o script para $SELF; o timer pode ficar desatualizado."
+    cat > "$UNIT_DIR/$SERVICE.service" <<EOF
+[Unit]
+Description=XUI - renovação do certificado SSL dos IPs do servidor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$SELF renew
+EOF
+    cat > "$UNIT_DIR/$SERVICE.timer" <<EOF
+[Unit]
+Description=XUI - verifica o certificado SSL dos IPs a cada 6 horas
+
+[Timer]
+OnBootSec=5min
+OnCalendar=*-*-* 00/6:17:00
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    rm -f "$OLD_CRON"
+    systemctl daemon-reload
+    systemctl enable --now "$SERVICE.timer" >/dev/null 2>&1
+    log "Serviço $SERVICE.service e timer $SERVICE.timer instalados."
+    if systemctl is-enabled certbot.timer >/dev/null 2>&1; then
+        if [ -z "$(ls /etc/letsencrypt/renewal/*.conf 2>/dev/null | grep -v "/$CERT_NAME.conf" || true)" ]; then
+            systemctl disable --now certbot.timer >/dev/null 2>&1 || true
+            log "certbot.timer do sistema desativado (não suporta certificado de IP)."
+        else
+            warn "há outros certificados no certbot do sistema; certbot.timer mantido ligado."
+        fi
+    fi
+}
+
+ssl_status() {
+    local ip
+    [ -f "$LIVE/cert.pem" ] || die "certificado $CERT_NAME ainda não existe."
+    echo "Certificado: $LIVE"
+    openssl x509 -in "$LIVE/cert.pem" -noout -issuer -enddate | sed 's/^/  /'
+    echo "  IPs no certificado: $(cert_ips | wc -l)"
+    for ip in $(cert_ips); do
+        printf '  %-16s ' "$ip"
+        curl -s -m 8 -o /dev/null -w 'HTTPS %{http_code} HTTP/%{http_version} verificacao=%{ssl_verify_result}\n' "https://$ip/" 2>/dev/null || echo "sem resposta"
+    done
+    echo "  Próxima verificação: $(systemctl show "$SERVICE.timer" -p NextElapseUSecRealtime --value 2>/dev/null || true)"
+    grep -qE 'listen[[:space:]]+443[[:space:]]+ssl' "$CONF"/ports/*.conf 2>/dev/null ||
+        warn "o nginx do XUI não está escutando na 443 com SSL: ative a porta HTTPS do servidor no painel."
+}
+
+ssl_lock() {
+    exec 9>"$LOCK"
+    flock -n 9 || die "já existe outra execução do certificado de IP em andamento; nada foi feito."
+}
+
+ssl_already_installed() {
+    [ -f "$LIVE/cert.pem" ] && [ -x "$HOOK" ] && [ -x "$SELF" ] || return 1
+    find_certbot || return 1
+    [ "$(wanted_ips)" = "$(cert_ips)" ] || return 1
+    openssl x509 -in "$LIVE/cert.pem" -noout -checkend 86400 >/dev/null 2>&1 || return 1
+    cmp -s "$LIVE/fullchain.pem" "$CONF/server.crt" || return 1
+    grep -qE "^ssl_certificate[[:space:]]+$CONF/server.crt;" "$CONF/ssl.conf" || return 1
+    systemctl is-active --quiet "$SERVICE.timer" || return 1
+}
+
+ssl_renew() {
+    local want have ok_text
+    local -a ok
+    find_certbot || die "rode a instalação primeiro."
+    want=$(wanted_ips); have=$(cert_ips)
+    if [ "$want" != "$have" ]; then
+        ok_text=$(check_ips $want) || exit 1
+        mapfile -t ok <<< "$ok_text"
+        if [ "$(printf '%s\n' "${ok[@]}")" != "$have" ]; then
+            issue_cert "${ok[@]}"
+            "$HOOK"
+            return 0
+        fi
+    fi
+    "$CERTBOT" renew --cert-name "$CERT_NAME" -q --no-random-sleep-on-renew
+}
+
+ssl_install() {
+    local ok_text
+    local -a ok
+    [ -x "$NGX_DIR/sbin/nginx" ] || die "nginx do XUI não encontrado em $NGX_DIR."
+    ssl_lock
+    if [ ${#SSL_IPS[@]} -gt 0 ]; then
+        mkdir -p /etc/letsencrypt
+        printf '%s\n' "${SSL_IPS[@]}" > "$IPLIST"
+        log "Usando somente os IPs informados (lista salva em $IPLIST)."
+    else
+        rm -f "$IPLIST"
+    fi
+    if [ "$FORCE" = 0 ] && ssl_already_installed; then
+        cmp -s "$(readlink -f "$0")" "$SELF" || install -m 755 "$(readlink -f "$0")" "$SELF"
+        if enable_http2; then ngx_xui -s reload; fi
+        log "Certificado de IP já instalado e em dia. Nada foi refeito. (use --force para refazer)"
+        ssl_status
+        return 0
+    fi
+    install_certbot
+    [ -n "$(wanted_ips)" ] || die "nenhum IP público nas interfaces (servidor atrás de NAT?). Informe os IPs: $0 1.2.3.4 ..."
+    ok_text=$(check_ips $(wanted_ips)) || exit 1
+    mapfile -t ok <<< "$ok_text"
+    backup_selfsigned
+    write_hook
+    issue_cert "${ok[@]}"
+    fix_ssl_conf
+    enable_http2 || true
+    "$HOOK"
+    setup_renewal
+    log "Certificado de IP instalado."
+    ssl_status
+}
+
+if [ "$MODE" != install ] && [ ${#SSL_IPS[@]} -gt 0 ]; then
+  die "IPs só podem ser informados na instalação, não em '$MODE'."
+fi
+if [ "$MODE" = status ]; then
+  ssl_status
+elif [ "$MODE" = renew ]; then
+  ssl_lock
+  ssl_renew
+elif [ "$SSL" = 1 ]; then
+  ssl_install
+elif [ ${#SSL_IPS[@]} -gt 0 ]; then
+  warn "IPs informados foram ignorados por causa de --no-ssl."
 fi
 
 log "Concluído."
