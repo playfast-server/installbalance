@@ -14,7 +14,9 @@
 # logrotate do php-fpm.log (copytruncate, sem reiniciar o PHP), ativa o fail2ban no
 # SSH sem banir o IP do MySQL, corrige o service, reinicia o XUI e emite o
 # certificado Let's Encrypt dos IPs públicos (válido ~6 dias; o timer renova sozinho
-# a cada 6 horas).
+# a cada 6 horas). No máximo 25 IPs no certificado. Se houver IPv6, os 3 primeiros
+# entram nessa conta e o restante é IPv4; os outros IPv6 ficam sem SSL. Mais de
+# 25 IPv4 aborta o SSL. No final, lista os IPv6 que ficaram com SSL.
 #
 # Uso:  sudo ./xui-fix-libs.sh            (pede SIM; depois pergunta se quer o SSL)
 #       sudo ./xui-fix-libs.sh 1.2.3.4    (certificado só para os IPs informados)
@@ -45,7 +47,9 @@
 #   1.2.3.4 ...       certificado só para esses IPs (v4/v6), gravados em
 #                     /etc/letsencrypt/xui-ip.list (sem IPs, usa todos os públicos)
 #                     Se houver IPv6 global, cria ports/ipv6.conf (listen [::]:porta)
-#                     — o XUI não sobrescreve esse arquivo — e inclui os v6 no certificado.
+#                     — o nginx escuta em todos. O certificado tem no máximo 25 IPs:
+#                     até 3 IPv6 (os primeiros) e o resto IPv4. Mais de 25 IPv4
+#                     aborta o SSL. No final, mostra os IPv6 que estão com SSL.
 #
 # O certificado exige porta 80 aberta em cada IP, nginx do XUI no ar e Python 3.10+
 # (venv em /opt/certbot-ip) ou, em Ubuntu mais antigo, certbot via snap. Também liga
@@ -100,12 +104,23 @@ SERVICE=xui-ssl-ip
 UNIT_DIR=/etc/systemd/system
 OLD_CRON=/etc/cron.d/certbot-xui-ip   # versão antiga do certificado usava cron
 IPLIST=/etc/letsencrypt/xui-ip.list   # criado só quando os IPs são informados à mão
+# 25 IPs no certificado. Havendo IPv6, até 3 (os primeiros) entram nessa conta.
+SSL_MAX_IPS=25
+SSL_MAX_IPV6=3
 export PYTHONWARNINGS=ignore
 
 FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1; LLOD_PATCH=1; DISABLE_RTMP=1; CPU_AFFINITY=1; NGINX_UPGRADE=1; FFMPEG_UPGRADE=1
 SSL=1; FORCE=0; LLOD_FORCE=0; MODE=install
 NEED_RESTART=0; NEED_LD=0
 SSL_IPS=()
+SSL_WANT=()
+SSL_WANT_READY=0
+SSL_ABORT=0
+SSL_FAILED=0
+SSL_SKIP4=()
+SSL_SKIP6=()
+SSL_PICK4=0
+SSL_PICK6=0
 for a in "$@"; do
   case $a in
     --no-cpu-affinity) CPU_AFFINITY=0 ;;
@@ -168,8 +183,60 @@ server_ips6() {
         { grep -vE '^(fc|fd)' || true; }
 }
 
-server_ips() {
-    { server_ips4; server_ips6; } | normalize_ips
+# Compacta e tira repetido, sem ordenar: "os 3 primeiros" seguem esta ordem
+# (ip addr, ou a ordem digitada na linha de comando).
+compress_ips_keep_order() {
+    python3 -c 'import sys, ipaddress
+seen=set()
+for line in sys.stdin:
+    s=line.strip()
+    if not s: continue
+    try: c=ipaddress.ip_address(s).compressed
+    except Exception: continue
+    if c in seen: continue
+    seen.add(c)
+    print(c)
+'
+}
+
+# stdin: IPs já compactados, na ordem. Preenche SSL_WANT (v4 depois v6),
+# SSL_SKIP4/SSL_SKIP6 e SSL_PICK4/SSL_PICK6.
+# Total <= 25. Se houver IPv6, até 3 primeiros ocupam vaga dentro dos 25
+# e o que sobra é IPv4. Mais de 25 IPv4: avisa e retorna 1 (não emite).
+select_cert_ips() {
+    local -a raw=() v4=() v6=()
+    local ip take6 room4
+    SSL_WANT=()
+    SSL_SKIP4=()
+    SSL_SKIP6=()
+    SSL_PICK4=0
+    SSL_PICK6=0
+    mapfile -t raw
+    for ip in "${raw[@]+"${raw[@]}"}"; do
+        [ -n "$ip" ] || continue
+        if [[ "$ip" == *:* ]]; then v6+=("$ip"); else v4+=("$ip"); fi
+    done
+    if [ ${#v4[@]} -gt "$SSL_MAX_IPS" ]; then
+        warn "há ${#v4[@]} IPv4; o certificado aceita no máximo $SSL_MAX_IPS. SSL abortado."
+        return 1
+    fi
+    take6=${#v6[@]}
+    [ "$take6" -gt "$SSL_MAX_IPV6" ] && take6=$SSL_MAX_IPV6
+    room4=$((SSL_MAX_IPS - take6))
+    if [ "$room4" -gt 0 ] && [ ${#v4[@]} -gt 0 ]; then
+        SSL_WANT=("${v4[@]:0:$room4}")
+    fi
+    SSL_PICK4=${#SSL_WANT[@]}
+    if [ ${#v4[@]} -gt "$SSL_PICK4" ]; then
+        SSL_SKIP4=("${v4[@]:$SSL_PICK4}")
+    fi
+    if [ "$take6" -gt 0 ]; then
+        SSL_WANT+=("${v6[@]:0:$take6}")
+        SSL_PICK6=$take6
+    fi
+    if [ ${#v6[@]} -gt "$take6" ]; then
+        SSL_SKIP6=("${v6[@]:$take6}")
+    fi
 }
 
 # ports/ipv6.conf: o root_signals do XUI só reescreve http.conf/https.conf;
@@ -779,16 +846,70 @@ fi
 fi   # fim da instalação; renew/status não passam daqui
 
 # 13) Certificado por último, para uma falha aqui não impedir o que já rodou acima.
-#     server_ips / enable_nginx_ipv6 já definidos no início da instalação.
+#     select_cert_ips / enable_nginx_ipv6 já definidos no início da instalação.
+
+# Preenche SSL_WANT com o que vai no certificado (ordenado, para comparar).
+# Retorna 1 se houver mais de 25 IPv4 — o SSL deve ser abortado.
+collect_ssl_ips() {
+    [ "$SSL_WANT_READY" = 1 ] && { [ "$SSL_ABORT" = 1 ] && return 1 || return 0; }
+    SSL_ABORT=0
+    if [ -s "$IPLIST" ]; then
+        select_cert_ips < <(compress_ips_keep_order < "$IPLIST")
+    else
+        select_cert_ips < <({ server_ips4; server_ips6; } | compress_ips_keep_order)
+    fi || {
+        SSL_ABORT=1
+        SSL_WANT=()
+        SSL_WANT_READY=1
+        return 1
+    }
+    if [ ${#SSL_WANT[@]} -gt 0 ]; then
+        mapfile -t SSL_WANT < <(printf '%s\n' "${SSL_WANT[@]}" | normalize_ips)
+    fi
+    SSL_WANT_READY=1
+    return 0
+}
+
+explain_ssl_limits() {
+    local total=$((SSL_PICK4 + SSL_PICK6))
+    log "Certificado: $SSL_PICK4 IPv4 + $SSL_PICK6 IPv6 = $total (máximo $SSL_MAX_IPS)."
+    if [ ${#SSL_SKIP4[@]} -gt 0 ]; then
+        warn "os $SSL_PICK6 IPv6 entram na conta dos $SSL_MAX_IPS; estes IPv4 ficam sem SSL:"
+        printf '    %s\n' "${SSL_SKIP4[@]}"
+    fi
+    if [ ${#SSL_SKIP6[@]} -gt 0 ]; then
+        warn "só os $SSL_MAX_IPV6 primeiros IPv6 entram no certificado; estes ficam sem SSL:"
+        printf '    %s\n' "${SSL_SKIP6[@]}"
+    fi
+}
 
 wanted_ips() {
-    if [ -s "$IPLIST" ]; then normalize_ips < "$IPLIST"; else server_ips; fi
+    collect_ssl_ips || return 1
+    [ ${#SSL_WANT[@]} -gt 0 ] && printf '%s\n' "${SSL_WANT[@]}"
 }
 
 cert_ips() {
     [ -f "$LIVE/cert.pem" ] || return 0
     openssl x509 -in "$LIVE/cert.pem" -noout -ext subjectAltName 2>/dev/null |
         { grep -oE 'IP Address:[^ ,]+' || true; } | sed 's/^IP Address://' | normalize_ips
+}
+
+# No final da execução: quais IPv6 estão de fato no certificado.
+report_ssl_ipv6() {
+    local -a on=()
+    local ip
+    if [ -f "$LIVE/cert.pem" ]; then
+        while read -r ip; do
+            [ -n "$ip" ] || continue
+            [[ "$ip" == *:* ]] && on+=("$ip")
+        done < <(cert_ips)
+    fi
+    if [ ${#on[@]} -eq 0 ]; then
+        log "IPv6 com SSL: nenhum."
+    else
+        log "IPv6 com SSL (${#on[@]}):"
+        printf '    %s\n' "${on[@]}"
+    fi
 }
 
 has_ip_support() { [ -x "$1" ] && "$1" --help all 2>/dev/null | grep -q -- '--ip-address'; }
@@ -843,7 +964,7 @@ check_ips() {
     done
     rm -f "$dir/$tok"
     [ ${#ok[@]} -gt 0 ] || die "nenhum IP respondeu na porta 80 pelo nginx do XUI."
-    [ ${#ok[@]} -le 100 ] || die "mais de 100 IPs; o limite por certificado é 100."
+    [ ${#ok[@]} -le "$SSL_MAX_IPS" ] || die "mais de $SSL_MAX_IPS IPs; o limite por certificado é $SSL_MAX_IPS. SSL abortado."
     printf '%s\n' "${ok[@]}" | normalize_ips
 }
 
@@ -1000,13 +1121,16 @@ ssl_already_installed() {
 
 ssl_renew() {
     local want have ok_text
-    local -a ok want_arr
+    local -a ok
     find_certbot || die "rode a instalação primeiro."
     enable_nginx_ipv6 || true
-    want=$(wanted_ips); have=$(cert_ips)
+    collect_ssl_ips || return 1
+    want=$(printf '%s\n' "${SSL_WANT[@]+"${SSL_WANT[@]}"}")
+    have=$(cert_ips)
     if [ "$want" != "$have" ]; then
-        mapfile -t want_arr < <(wanted_ips)
-        ok_text=$(check_ips "${want_arr[@]}") || exit 1
+        [ ${#SSL_WANT[@]} -gt 0 ] || die "nenhum IP público para o certificado."
+        explain_ssl_limits
+        ok_text=$(check_ips "${SSL_WANT[@]}") || exit 1
         mapfile -t ok <<< "$ok_text"
         if [ "$(printf '%s\n' "${ok[@]}")" != "$have" ]; then
             issue_cert "${ok[@]}"
@@ -1019,17 +1143,21 @@ ssl_renew() {
 
 ssl_install() {
     local ok_text
-    local -a ok want_arr
+    local -a ok
     [ -x "$NGX_DIR/sbin/nginx" ] || die "nginx do XUI não encontrado em $NGX_DIR."
     ssl_lock
     if [ ${#SSL_IPS[@]} -gt 0 ]; then
         mkdir -p /etc/letsencrypt
-        printf '%s\n' "${SSL_IPS[@]}" | normalize_ips > "$IPLIST"
+        printf '%s\n' "${SSL_IPS[@]}" | compress_ips_keep_order > "$IPLIST"
         log "Usando somente os IPs informados (lista salva em $IPLIST)."
     else
         rm -f "$IPLIST"
+        SSL_WANT_READY=0
     fi
     enable_nginx_ipv6 || true
+    collect_ssl_ips || return 1
+    [ ${#SSL_WANT[@]} -gt 0 ] || die "nenhum IP público nas interfaces (servidor atrás de NAT?). Informe os IPs: $0 1.2.3.4 ..."
+    explain_ssl_limits
     if [ "$FORCE" = 0 ] && ssl_already_installed; then
         cmp -s "$(readlink -f "$0")" "$SELF" || install -m 755 "$(readlink -f "$0")" "$SELF"
         if enable_http2; then ngx_xui -s reload; fi
@@ -1038,9 +1166,7 @@ ssl_install() {
         return 0
     fi
     install_certbot
-    [ -n "$(wanted_ips)" ] || die "nenhum IP público nas interfaces (servidor atrás de NAT?). Informe os IPs: $0 1.2.3.4 ..."
-    mapfile -t want_arr < <(wanted_ips)
-    ok_text=$(check_ips "${want_arr[@]}") || exit 1
+    ok_text=$(check_ips "${SSL_WANT[@]}") || exit 1
     mapfile -t ok <<< "$ok_text"
     backup_selfsigned
     write_hook
@@ -1078,11 +1204,20 @@ elif [ "$MODE" = status ]; then
   ssl_status
 elif [ "$MODE" = renew ]; then
   ssl_lock
-  ssl_renew
+  ssl_renew || SSL_FAILED=1
 elif [ "$SSL" = 1 ]; then
-  ssl_install
+  ssl_install || SSL_FAILED=1
 elif [ ${#SSL_IPS[@]} -gt 0 ]; then
   warn "IPs informados foram ignorados por causa de --no-ssl."
 fi
 
+report_ssl_ipv6
+if [ "$SSL_FAILED" = 1 ]; then
+  if [ -f "$LIVE/cert.pem" ]; then
+    warn "SSL abortado. O certificado em uso não foi alterado."
+  else
+    warn "SSL abortado. Nenhum certificado foi emitido."
+  fi
+  exit 1
+fi
 log "Concluído."
