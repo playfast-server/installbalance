@@ -309,52 +309,6 @@ if [ $REDIS_PATCH = 1 ] && [ -f "$SP" ]; then
 fi
 
 
-# 6b) llod.php corrigido: mata LLOD órfãos e sai quando o monitor some.
-#     Sem pergunta. Baixa de $LLOD_URL. Backup em $LLOD_BK (llod.php.orig nunca sobrescrito).
-if [ $LLOD_PATCH = 1 ]; then
-  if [ ! -f "$LLOD_TARGET" ]; then
-    warn "llod.php não encontrado em $LLOD_TARGET — patch NÃO aplicado."
-  elif grep -aq "$LLOD_MARK" "$LLOD_TARGET" 2>/dev/null; then
-    log "Patch do llod.php já aplicado."
-  else
-    _llod_php=$PHP_BIN
-    [ -x "$XUI/bin/php/bin/php_7.4" ] && _llod_php=$XUI/bin/php/bin/php_7.4
-    _sha=$(sha256sum < "$LLOD_TARGET" | cut -d' ' -f1)
-    if [ "$_sha" != "$LLOD_ORIG_SHA" ] && [ "$LLOD_FORCE" != 1 ]; then
-      warn "llod.php diferente do original testado (outra versão do XUI?). Patch NÃO aplicado."
-      warn "Para forçar: $0 --force-llod"
-    else
-      mkdir -p "$LLOD_BK"; chmod 700 "$LLOD_BK"
-      if [ ! -f "$LLOD_BK/llod.php.orig" ]; then
-        cp -p "$LLOD_TARGET" "$LLOD_BK/llod.php.orig"
-      fi
-      if [ ! -s "$LLOD_BK/llod.php.orig" ]; then
-        warn "Backup do llod.php original falhou — nada foi alterado."
-      elif ! curl -fsS --max-time 120 -o "$TMP/llod.php.new" "$LLOD_URL"; then
-        warn "Falha ao baixar $LLOD_URL — llod.php NÃO instalado."
-      else
-        _new_sha=$(sha256sum < "$TMP/llod.php.new" | cut -d' ' -f1)
-        if [ "$_new_sha" != "$LLOD_FIXED_SHA" ]; then
-          warn "SHA do llod.php baixado não confere ($_new_sha) — nada foi alterado."
-        elif ! grep -aq "$LLOD_MARK" "$TMP/llod.php.new" 2>/dev/null; then
-          warn "Download de llod.php sem a marca da versão corrigida — nada foi alterado."
-        elif ! "$_llod_php" -l "$TMP/llod.php.new" >/dev/null 2>&1; then
-          warn "llod.php baixado não passou no lint do PHP — nada foi alterado."
-        else
-          cp -p "$LLOD_TARGET" "$LLOD_BK/llod.php.$(date +%F-%H%M%S)"
-          _tmp="$LLOD_TARGET.tmp.$$"
-          cp "$TMP/llod.php.new" "$_tmp"
-          chown xui:xui "$_tmp"; chmod 550 "$_tmp"
-          mv -f "$_tmp" "$LLOD_TARGET"
-          date +%s > "$LLOD_STAMP"
-          log "llod.php corrigido instalado de $LLOD_URL (backup: $LLOD_BK/llod.php.orig). Rollback: $0 --llod-rollback"
-        fi
-      fi
-    fi
-    unset _llod_php _sha _new_sha _tmp
-  fi
-fi
-
 # 7) Correções opcionais do serviço
 if [ $FIX_SERVICE = 1 ]; then
   SVC_BK=""
@@ -547,8 +501,57 @@ if [ $FFMPEG_UPGRADE = 1 ]; then
   fi
 fi
 
+# 7e) llod.php corrigido: mata LLOD órfãos e sai quando o monitor some.
+#     Sem pergunta. Baixa de $LLOD_URL. Roda imediatamente antes do reinício do xuione.
+#     Backup em $LLOD_BK (llod.php.orig nunca sobrescrito).
+if [ $LLOD_PATCH = 1 ]; then
+  if [ ! -f "$LLOD_TARGET" ]; then
+    warn "llod.php não encontrado em $LLOD_TARGET — patch NÃO aplicado."
+  elif grep -aq "$LLOD_MARK" "$LLOD_TARGET" 2>/dev/null; then
+    log "Patch do llod.php já aplicado."
+  else
+    _llod_php=$PHP_BIN
+    [ -x "$XUI/bin/php/bin/php_7.4" ] && _llod_php=$XUI/bin/php/bin/php_7.4
+    _sha=$(sha256sum < "$LLOD_TARGET" | cut -d' ' -f1)
+    if [ "$_sha" != "$LLOD_ORIG_SHA" ] && [ "$LLOD_FORCE" != 1 ]; then
+      warn "llod.php diferente do original testado (outra versão do XUI?). Patch NÃO aplicado."
+      warn "Para forçar: $0 --force-llod"
+    else
+      mkdir -p "$LLOD_BK"; chmod 700 "$LLOD_BK"
+      if [ ! -f "$LLOD_BK/llod.php.orig" ]; then
+        cp -p "$LLOD_TARGET" "$LLOD_BK/llod.php.orig"
+      fi
+      if [ ! -s "$LLOD_BK/llod.php.orig" ]; then
+        warn "Backup do llod.php original falhou — nada foi alterado."
+      elif ! curl -fsS --max-time 120 -o "$TMP/llod.php.new" "$LLOD_URL"; then
+        warn "Falha ao baixar $LLOD_URL — llod.php NÃO instalado."
+      else
+        _new_sha=$(sha256sum < "$TMP/llod.php.new" | cut -d' ' -f1)
+        if [ "$_new_sha" != "$LLOD_FIXED_SHA" ]; then
+          warn "SHA do llod.php baixado não confere ($_new_sha) — nada foi alterado."
+        elif ! grep -aq "$LLOD_MARK" "$TMP/llod.php.new" 2>/dev/null; then
+          warn "Download de llod.php sem a marca da versão corrigida — nada foi alterado."
+        elif ! "$_llod_php" -l "$TMP/llod.php.new" >/dev/null 2>&1; then
+          warn "llod.php baixado não passou no lint do PHP — nada foi alterado."
+        else
+          cp -p "$LLOD_TARGET" "$LLOD_BK/llod.php.$(date +%F-%H%M%S)"
+          _tmp="$LLOD_TARGET.tmp.$$"
+          cp "$TMP/llod.php.new" "$_tmp"
+          chown xui:xui "$_tmp"; chmod 550 "$_tmp"
+          mv -f "$_tmp" "$LLOD_TARGET"
+          date +%s > "$LLOD_STAMP"
+          log "llod.php corrigido instalado de $LLOD_URL (backup: $LLOD_BK/llod.php.orig). Rollback: $0 --llod-rollback"
+          NEED_RESTART=1
+        fi
+      fi
+    fi
+    unset _llod_php _sha _new_sha _tmp
+  fi
+fi
+
+
 # 8) Sobe o xuione. Reinicia só se esta execução mudou algo que o processo em
-#    memória ainda não tem (libs, nginx, service, affinity, ffmpeg). Se já está no ar e
+#    memória ainda não tem (libs, nginx, service, affinity, ffmpeg, llod). Se já está no ar e
 #    nada mudou, não mexe.
 xui_wait() {
   for i in $(seq 1 20); do pgrep -u xui -f 'php-fpm: master' >/dev/null && break; sleep 1; done
