@@ -17,6 +17,8 @@
 # a cada 6 horas). No máximo 25 IPs no certificado. Se houver IPv6, os 3 primeiros
 # entram nessa conta e o restante é IPv4; os outros IPv6 ficam sem SSL. Mais de
 # 25 IPv4 aborta o SSL. No final, lista os IPv6 que ficaram com SSL.
+# enable_https=1 neste servidor só se o certificado terminar sem erro.
+# O nginx escuta em IPv6 por padrão (ports/ipv6.conf, listen [::]).
 #
 # Uso:  sudo ./xui-fix-libs.sh            (pede SIM; depois pergunta se quer o SSL)
 #       sudo ./xui-fix-libs.sh 1.2.3.4    (certificado só para os IPs informados)
@@ -27,8 +29,9 @@
 #     2) instalar o certificado Let's Encrypt dos IPs (pula se --no-ssl).
 #   (padrão)          corrige os "[ ... ]]" de /home/xui/service, comenta a linha que
 #                     inicia o nginx_rtmp, remove a chave inválida ExecRestart da unit
-#                     systemd e tira a permissão de execução da unit. No final reinicia
-#                     o xuione só se algo mudou nesta execução, ou inicia se estiver parado.
+#                     systemd e tira a permissão de execução da unit. O xuione só é
+#                     reiniciado no fim, depois do certificado, e só se algo mudou.
+#                     Se estiver parado, é iniciado antes do SSL para a porta 80.
 #   --keep-rtmp       não comenta a linha do nginx_rtmp
 #   --no-cpu-affinity não adiciona "worker_cpu_affinity auto;" no nginx.conf do XUI
 #                     (por padrão adiciona, testa com nginx -t e restaura se falhar)
@@ -46,8 +49,8 @@
 #   status            mostra o certificado atual e testa cada IP
 #   1.2.3.4 ...       certificado só para esses IPs (v4/v6), gravados em
 #                     /etc/letsencrypt/xui-ip.list (sem IPs, usa todos os públicos)
-#                     Se houver IPv6 global, cria ports/ipv6.conf (listen [::]:porta)
-#                     — o nginx escuta em todos. O certificado tem no máximo 25 IPs:
+#                     Por padrão cria ports/ipv6.conf (listen [::]:porta): o nginx
+#                     escuta em IPv6. O certificado tem no máximo 25 IPs:
 #                     até 3 IPv6 (os primeiros) e o resto IPv4. Mais de 25 IPv4
 #                     aborta o SSL. No final, mostra os IPv6 que estão com SSL.
 #
@@ -117,6 +120,7 @@ SSL_WANT=()
 SSL_WANT_READY=0
 SSL_ABORT=0
 SSL_FAILED=0
+SSL_OK=0
 SSL_SKIP4=()
 SSL_SKIP6=()
 SSL_PICK4=0
@@ -241,18 +245,11 @@ select_cert_ips() {
 
 # ports/ipv6.conf: o root_signals do XUI só reescreve http.conf/https.conf;
 # este arquivo entra no include ports/*.conf e sobrevive.
+# Padrão: listen [::] nas mesmas portas do IPv4. Sem pergunta. Se o nginx
+# recusar (IPv6 desligado no sistema), o arquivo é removido.
 enable_nginx_ipv6() {
-    local f=$CONF/ports/ipv6.conf body="" p http_ports=() https_ports=()
+    local f=$CONF/ports/ipv6.conf body="" p n http_ports=() https_ports=()
     [ -d "$CONF/ports" ] || return 1
-    if [ -z "$(server_ips6)" ]; then
-        if [ -f "$f" ]; then
-            rm -f "$f"
-            log "Sem IPv6 público — removido $f."
-            return 0
-        fi
-        log "Sem IPv6 público nas interfaces — nginx IPv6 não configurado."
-        return 1
-    fi
     while read -r p; do [ -n "$p" ] && http_ports+=("$p"); done < <(
         grep -E '^[[:space:]]*listen[[:space:]]+[0-9]+' "$CONF/ports/http.conf" 2>/dev/null |
             grep -v '\[::\]' | grep -oE 'listen[[:space:]]+[0-9]+' | grep -oE '[0-9]+' || true
@@ -268,7 +265,7 @@ enable_nginx_ipv6() {
     for p in "${http_ports[@]}"; do body+="listen [::]:$p;"$'\n'; done
     for p in "${https_ports[@]}"; do body+="listen [::]:$p ssl;"$'\n'; done
     if [ -f "$f" ] && [ "$(cat "$f")" = "$body" ]; then
-        log "nginx IPv6 já configurado em $f."
+        log "nginx IPv6 já é o padrão em $f."
         return 0
     fi
     [ -f "$f" ] && [ ! -f "$f.bak.pre-ipv6" ] && cp -a "$f" "$f.bak.pre-ipv6" || true
@@ -279,7 +276,11 @@ enable_nginx_ipv6() {
         warn "nginx -t falhou com listen [::] — $f removido."
         return 1
     fi
-    log "nginx IPv6 ligado em $f ($(server_ips6 | wc -l) endereço(s) público(s))."
+    n=$(server_ips6 | wc -l)
+    log "nginx IPv6 ligado por padrão em $f ($n endereço(s) público(s))."
+    if pgrep -u xui -f 'nginx: master' >/dev/null 2>&1; then
+        runuser -u xui -- "$NGX_DIR/sbin/nginx" -s reload >/dev/null 2>&1 || true
+    fi
     NEED_RESTART=1
     return 0
 }
@@ -692,13 +693,12 @@ if [ $LLOD_PATCH = 1 ]; then
   fi
 fi
 
-# 7f) IPv6 no nginx: se houver endereço global, cria ports/ipv6.conf (listen [::]:porta).
+# 7f) IPv6 no nginx, por padrão: ports/ipv6.conf com listen [::]:porta.
 #     Arquivo separado para o XUI não apagar ao reescrever http.conf/https.conf.
 enable_nginx_ipv6 || true
 
-# 8) Sobe o xuione. Reinicia só se esta execução mudou algo que o processo em
-#    memória ainda não tem (libs, nginx, service, affinity, ffmpeg, llod, ipv6). Se já está no ar e
-#    nada mudou, não mexe.
+# 8) Não reinicia aqui. O certificado entra depois; se o xuione reiniciar antes,
+#    o SSL não fica ativo. Só inicia se estiver parado, para a porta 80 responder.
 xui_wait() {
   for i in $(seq 1 20); do pgrep -u xui -f 'php-fpm: master' >/dev/null && break; sleep 1; done
   if pgrep -u xui -f 'php-fpm: master' >/dev/null; then
@@ -709,19 +709,12 @@ xui_wait() {
   fi
 }
 if [ $RESTART = 1 ] && systemctl list-unit-files xuione.service >/dev/null 2>&1; then
-  if [ $NEED_RESTART = 1 ]; then
-    log "Reiniciando xuione (daemon-reload + stop + start)..."
-    systemctl daemon-reload
-    systemctl stop xuione || true
-    sleep 2
-    systemctl start xuione
-    xui_wait
-  elif ! systemctl is-active --quiet xuione; then
-    log "xuione parado — iniciando."
+  if ! systemctl is-active --quiet xuione; then
+    log "xuione parado — iniciando para o certificado. O restart fica para o final."
     systemctl start xuione
     xui_wait
   else
-    log "Nada novo nesta execução. xuione já está ativo."
+    log "xuione segue no ar. O restart fica para o final, depois do certificado."
   fi
 fi
 
@@ -1072,8 +1065,18 @@ WantedBy=timers.target
 EOF
     rm -f "$OLD_CRON"
     systemctl daemon-reload
-    systemctl enable --now "$SERVICE.timer" >/dev/null 2>&1
-    log "Serviço $SERVICE.service e timer $SERVICE.timer instalados."
+    # Persistent=true, ao ativar, dispara o que "perdeu". Esta execução ainda
+    # segura /run/xui-ssl-ip.lock, então o renew imediato saía com erro.
+    # O carimbo diz que acabou de rodar; o timer espera o próximo horário.
+    systemctl enable "$SERVICE.timer" >/dev/null 2>&1
+    if systemctl is-active --quiet "$SERVICE.timer"; then
+        log "Timer $SERVICE.timer já ativo. Não foi disparado nesta instalação."
+    else
+        mkdir -p /var/lib/systemd/timers
+        touch "/var/lib/systemd/timers/stamp-$SERVICE.timer"
+        systemctl start "$SERVICE.timer"
+        log "Timer $SERVICE.timer armado. A primeira verificação fica para o próximo horário."
+    fi
     if systemctl is-enabled certbot.timer >/dev/null 2>&1; then
         if [ -z "$(ls /etc/letsencrypt/renewal/*.conf 2>/dev/null | grep -v "/$CERT_NAME.conf" || true)" ]; then
             systemctl disable --now certbot.timer >/dev/null 2>&1 || true
@@ -1163,6 +1166,7 @@ ssl_install() {
         if enable_http2; then ngx_xui -s reload; fi
         log "Certificado de IP já instalado e em dia. Nada foi refeito. (use --force para refazer)"
         ssl_status
+        SSL_OK=1
         return 0
     fi
     install_certbot
@@ -1175,8 +1179,65 @@ ssl_install() {
     enable_http2 || true
     "$HOOK"
     setup_renewal
+    NEED_RESTART=1
+    SSL_OK=1
     log "Certificado de IP instalado (IPv4/IPv6 que responderam na porta 80)."
     ssl_status
+}
+
+# Liga HTTPS no painel deste servidor. Só o chamador chama isso quando o
+# certificado terminou sem erro.
+enable_xui_https() {
+    local cfg=$XUI/config/config.ini cnf bin cur
+    local host db port user pass sid
+    ini_val() {
+        local v
+        v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$cfg" | head -n 1 | sed 's/[[:space:]]*$//')
+        v=${v#\"}; v=${v%\"}; v=${v#\'}; v=${v%\'}
+        printf '%s' "$v"
+    }
+    esc() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; printf '%s' "$s"; }
+    [ -f "$cfg" ] || { warn "config.ini ausente — enable_https não foi ligado."; return 0; }
+    host=$(ini_val hostname)
+    db=$(ini_val database)
+    port=$(ini_val port)
+    user=$(ini_val username)
+    pass=$(ini_val password)
+    sid=$(ini_val server_id)
+    [ -n "$port" ] || port=3306
+    [[ "$sid" =~ ^[0-9]+$ ]] || { warn "server_id inválido em $cfg — enable_https não foi ligado."; return 0; }
+    [ -n "$host" ] && [ -n "$db" ] && [ -n "$user" ] || { warn "config.ini sem MySQL — enable_https não foi ligado."; return 0; }
+    if command -v mysql >/dev/null 2>&1; then bin=mysql
+    elif command -v mariadb >/dev/null 2>&1; then bin=mariadb
+    else warn "cliente mysql ausente — enable_https não foi ligado."; return 0
+    fi
+    cnf=$(mktemp)
+    chmod 600 "$cnf"
+    printf '%s\n' '[client]' \
+        "host=\"$(esc "$host")\"" "port=$port" "user=\"$(esc "$user")\"" \
+        "password=\"$(esc "$pass")\"" "database=\"$(esc "$db")\"" > "$cnf"
+    cur=$("$bin" --defaults-extra-file="$cnf" -N -B -e "SELECT enable_https FROM servers WHERE id=${sid}" 2>/dev/null) || {
+        rm -f "$cnf"
+        warn "não li enable_https do servidor $sid — nada foi alterado."
+        return 0
+    }
+    if [ -z "$cur" ]; then
+        rm -f "$cnf"
+        warn "servidor $sid não está na tabela servers — enable_https não foi ligado."
+        return 0
+    fi
+    if [ "$cur" = "1" ]; then
+        rm -f "$cnf"
+        log "enable_https já é 1 no servidor $sid."
+        return 0
+    fi
+    if "$bin" --defaults-extra-file="$cnf" -e "UPDATE servers SET enable_https=1 WHERE id=${sid}"; then
+        log "enable_https=1 no servidor $sid."
+        NEED_RESTART=1
+    else
+        warn "não consegui gravar enable_https=1 no servidor $sid."
+    fi
+    rm -f "$cnf"
 }
 
 if [ "$MODE" != install ] && [ ${#SSL_IPS[@]} -gt 0 ]; then
@@ -1209,6 +1270,30 @@ elif [ "$SSL" = 1 ]; then
   ssl_install || SSL_FAILED=1
 elif [ ${#SSL_IPS[@]} -gt 0 ]; then
   warn "IPs informados foram ignorados por causa de --no-ssl."
+fi
+
+# Restart único, depois de libs, nginx, IPv6 e certificado. Antes disso o SSL
+# era gravado com o xuione já reiniciado e não ficava ativo.
+# enable_https só entra se o certificado terminou sem erro, e antes do restart
+# para o XUI subir já com HTTPS ligado.
+if [ "$SSL_OK" = 1 ]; then
+  enable_xui_https
+fi
+if [ "$MODE" = install ] && [ "$RESTART" = 1 ] && systemctl list-unit-files xuione.service >/dev/null 2>&1; then
+  if [ "$NEED_RESTART" = 1 ]; then
+    log "Reiniciando xuione agora que o restante já rodou (daemon-reload + stop + start)..."
+    systemctl daemon-reload
+    systemctl stop xuione || true
+    sleep 2
+    systemctl start xuione
+    xui_wait
+  elif ! systemctl is-active --quiet xuione; then
+    log "xuione parado — iniciando."
+    systemctl start xuione
+    xui_wait
+  else
+    log "Nada novo nesta execução. xuione já está ativo."
+  fi
 fi
 
 report_ssl_ipv6
