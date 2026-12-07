@@ -42,8 +42,10 @@
 #   --force           refaz o certificado mesmo se já estiver em dia
 #   renew             só renova o certificado (não mexe em lib, nginx, fail2ban)
 #   status            mostra o certificado atual e testa cada IP
-#   1.2.3.4 ...       certificado só para esses IPs, gravados em
+#   1.2.3.4 ...       certificado só para esses IPs (v4/v6), gravados em
 #                     /etc/letsencrypt/xui-ip.list (sem IPs, usa todos os públicos)
+#                     Se houver IPv6 global, cria ports/ipv6.conf (listen [::]:porta)
+#                     — o XUI não sobrescreve esse arquivo — e inclui os v6 no certificado.
 #
 # O certificado exige porta 80 aberta em cada IP, nginx do XUI no ar e Python 3.10+
 # (venv em /opt/certbot-ip) ou, em Ubuntu mais antigo, certbot via snap. Também liga
@@ -126,6 +128,8 @@ for a in "$@"; do
     *)
       if [[ "$a" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         SSL_IPS+=("$a")
+      elif [[ "$a" == *:*:* ]] || [[ "$a" =~ ^[0-9a-fA-F:]+$ && "$a" == *:* ]]; then
+        SSL_IPS+=("$a")
       else
         echo "Opção desconhecida: $a"; exit 1
       fi
@@ -140,6 +144,78 @@ die()  { echo -e "\e[1;31m[x]\e[0m $*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "Rode como root."
 [ "$(dpkg --print-architecture)" = amd64 ] || die "Somente amd64 é suportado."
 [ -x "$PHP_BIN" ] || die "PHP do XUI não encontrado em $PHP_BIN (o XUI está instalado?)."
+
+# --- IPv4/IPv6 helpers (nginx listen + certificado; também em renew/status) ---
+normalize_ips() {
+    # compacta IPv6 e ordena, para comparar lista do servidor x lista do certificado
+    sort -u | python3 -c 'import sys, ipaddress
+for line in sys.stdin:
+    s=line.strip()
+    if not s: continue
+    try: print(ipaddress.ip_address(s).compressed)
+    except Exception: print(s)
+' 2>/dev/null | sort -u
+}
+
+server_ips4() {
+    ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 |
+        { grep -vE '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|169\.254\.|127\.)' || true; }
+}
+
+server_ips6() {
+    # scope global exclui fe80::; tira ULA (fc/fd) e deixa só público
+    ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 |
+        { grep -vE '^(fc|fd)' || true; }
+}
+
+server_ips() {
+    { server_ips4; server_ips6; } | normalize_ips
+}
+
+# ports/ipv6.conf: o root_signals do XUI só reescreve http.conf/https.conf;
+# este arquivo entra no include ports/*.conf e sobrevive.
+enable_nginx_ipv6() {
+    local f=$CONF/ports/ipv6.conf body="" p http_ports=() https_ports=()
+    [ -d "$CONF/ports" ] || return 1
+    if [ -z "$(server_ips6)" ]; then
+        if [ -f "$f" ]; then
+            rm -f "$f"
+            log "Sem IPv6 público — removido $f."
+            return 0
+        fi
+        log "Sem IPv6 público nas interfaces — nginx IPv6 não configurado."
+        return 1
+    fi
+    while read -r p; do [ -n "$p" ] && http_ports+=("$p"); done < <(
+        grep -E '^[[:space:]]*listen[[:space:]]+[0-9]+' "$CONF/ports/http.conf" 2>/dev/null |
+            grep -v '\[::\]' | grep -oE 'listen[[:space:]]+[0-9]+' | grep -oE '[0-9]+' || true
+    )
+    while read -r p; do [ -n "$p" ] && https_ports+=("$p"); done < <(
+        grep -E '^[[:space:]]*listen[[:space:]]+[0-9]+.*ssl' "$CONF/ports/https.conf" 2>/dev/null |
+            grep -v '\[::\]' | grep -oE 'listen[[:space:]]+[0-9]+' | grep -oE '[0-9]+' || true
+    )
+    if [ ${#http_ports[@]} -eq 0 ] && [ ${#https_ports[@]} -eq 0 ]; then
+        warn "não achei portas em ports/http.conf|https.conf — IPv6 no nginx NÃO configurado."
+        return 1
+    fi
+    for p in "${http_ports[@]}"; do body+="listen [::]:$p;"$'\n'; done
+    for p in "${https_ports[@]}"; do body+="listen [::]:$p ssl;"$'\n'; done
+    if [ -f "$f" ] && [ "$(cat "$f")" = "$body" ]; then
+        log "nginx IPv6 já configurado em $f."
+        return 0
+    fi
+    [ -f "$f" ] && [ ! -f "$f.bak.pre-ipv6" ] && cp -a "$f" "$f.bak.pre-ipv6" || true
+    printf '%s' "$body" > "$f"
+    chown xui:xui "$f"; chmod 550 "$f"
+    if [ -x "$NGX_DIR/sbin/nginx" ] && ! runuser -u xui -- "$NGX_DIR/sbin/nginx" -t -q >/dev/null 2>&1; then
+        rm -f "$f"
+        warn "nginx -t falhou com listen [::] — $f removido."
+        return 1
+    fi
+    log "nginx IPv6 ligado em $f ($(server_ips6 | wc -l) endereço(s) público(s))."
+    NEED_RESTART=1
+    return 0
+}
 
 # renew e status não entram aqui. O certificado fica no final do arquivo.
 if [ "$MODE" = install ]; then
@@ -549,9 +625,12 @@ if [ $LLOD_PATCH = 1 ]; then
   fi
 fi
 
+# 7f) IPv6 no nginx: se houver endereço global, cria ports/ipv6.conf (listen [::]:porta).
+#     Arquivo separado para o XUI não apagar ao reescrever http.conf/https.conf.
+enable_nginx_ipv6 || true
 
 # 8) Sobe o xuione. Reinicia só se esta execução mudou algo que o processo em
-#    memória ainda não tem (libs, nginx, service, affinity, ffmpeg, llod). Se já está no ar e
+#    memória ainda não tem (libs, nginx, service, affinity, ffmpeg, llod, ipv6). Se já está no ar e
 #    nada mudou, não mexe.
 xui_wait() {
   for i in $(seq 1 20); do pgrep -u xui -f 'php-fpm: master' >/dev/null && break; sleep 1; done
@@ -700,20 +779,16 @@ fi
 fi   # fim da instalação; renew/status não passam daqui
 
 # 13) Certificado por último, para uma falha aqui não impedir o que já rodou acima.
-server_ips() {
-    ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 |
-        { grep -vE '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|169\.254\.|127\.)' || true; } |
-        sort -uV
-}
+#     server_ips / enable_nginx_ipv6 já definidos no início da instalação.
 
 wanted_ips() {
-    if [ -s "$IPLIST" ]; then sort -uV "$IPLIST"; else server_ips; fi
+    if [ -s "$IPLIST" ]; then normalize_ips < "$IPLIST"; else server_ips; fi
 }
 
 cert_ips() {
     [ -f "$LIVE/cert.pem" ] || return 0
     openssl x509 -in "$LIVE/cert.pem" -noout -ext subjectAltName 2>/dev/null |
-        { grep -oE 'IP Address:[0-9.]+' || true; } | cut -d: -f2 | sort -uV
+        { grep -oE 'IP Address:[^ ,]+' || true; } | sed 's/^IP Address://' | normalize_ips
 }
 
 has_ip_support() { [ -x "$1" ] && "$1" --help all 2>/dev/null | grep -q -- '--ip-address'; }
@@ -749,11 +824,18 @@ install_certbot() {
 
 # stdout = só os IPs que responderam. Avisos vão para stderr (o chamador captura o stdout).
 check_ips() {
-    local dir=$WEBROOT/.well-known/acme-challenge tok ok=() ip
+    local dir=$WEBROOT/.well-known/acme-challenge tok ok=() ip url got
     tok="xui-check-$$"
     mkdir -p "$dir"; echo "$tok" > "$dir/$tok"; chown -R xui:xui "$WEBROOT/.well-known"
     for ip in "$@"; do
-        if [ "$(curl -s -m 8 "http://$ip/.well-known/acme-challenge/$tok" 2>/dev/null)" = "$tok" ]; then
+        if [[ "$ip" == *:* ]]; then
+            url="http://[$ip]/.well-known/acme-challenge/$tok"
+            got=$(curl -g -6 -s -m 8 "$url" 2>/dev/null || true)
+        else
+            url="http://$ip/.well-known/acme-challenge/$tok"
+            got=$(curl -s -m 8 "$url" 2>/dev/null || true)
+        fi
+        if [ "$got" = "$tok" ]; then
             ok+=("$ip")
         else
             warn "$ip não responde na porta 80 pelo nginx do XUI; ficará fora do certificado." >&2
@@ -762,7 +844,7 @@ check_ips() {
     rm -f "$dir/$tok"
     [ ${#ok[@]} -gt 0 ] || die "nenhum IP respondeu na porta 80 pelo nginx do XUI."
     [ ${#ok[@]} -le 100 ] || die "mais de 100 IPs; o limite por certificado é 100."
-    printf '%s\n' "${ok[@]}"
+    printf '%s\n' "${ok[@]}" | normalize_ips
 }
 
 write_hook() {
@@ -887,12 +969,17 @@ ssl_status() {
     echo "Certificado: $LIVE"
     openssl x509 -in "$LIVE/cert.pem" -noout -issuer -enddate | sed 's/^/  /'
     echo "  IPs no certificado: $(cert_ips | wc -l)"
-    for ip in $(cert_ips); do
-        printf '  %-16s ' "$ip"
-        curl -s -m 8 -o /dev/null -w 'HTTPS %{http_code} HTTP/%{http_version} verificacao=%{ssl_verify_result}\n' "https://$ip/" 2>/dev/null || echo "sem resposta"
-    done
+    while read -r ip; do
+        [ -n "$ip" ] || continue
+        printf '  %-40s ' "$ip"
+        if [[ "$ip" == *:* ]]; then
+            curl -g -6 -s -m 8 -o /dev/null -w 'HTTPS %{http_code} HTTP/%{http_version} verificacao=%{ssl_verify_result}\n' "https://[$ip]/" 2>/dev/null || echo "sem resposta"
+        else
+            curl -s -m 8 -o /dev/null -w 'HTTPS %{http_code} HTTP/%{http_version} verificacao=%{ssl_verify_result}\n' "https://$ip/" 2>/dev/null || echo "sem resposta"
+        fi
+    done < <(cert_ips)
     echo "  Próxima verificação: $(systemctl show "$SERVICE.timer" -p NextElapseUSecRealtime --value 2>/dev/null || true)"
-    grep -qE 'listen[[:space:]]+443[[:space:]]+ssl' "$CONF"/ports/*.conf 2>/dev/null ||
+    grep -qE 'listen[[:space:]]+(\[::\]:)?[0-9]+[[:space:]]+ssl' "$CONF"/ports/*.conf 2>/dev/null ||
         warn "o nginx do XUI não está escutando na 443 com SSL: ative a porta HTTPS do servidor no painel."
 }
 
@@ -913,11 +1000,13 @@ ssl_already_installed() {
 
 ssl_renew() {
     local want have ok_text
-    local -a ok
+    local -a ok want_arr
     find_certbot || die "rode a instalação primeiro."
+    enable_nginx_ipv6 || true
     want=$(wanted_ips); have=$(cert_ips)
     if [ "$want" != "$have" ]; then
-        ok_text=$(check_ips $want) || exit 1
+        mapfile -t want_arr < <(wanted_ips)
+        ok_text=$(check_ips "${want_arr[@]}") || exit 1
         mapfile -t ok <<< "$ok_text"
         if [ "$(printf '%s\n' "${ok[@]}")" != "$have" ]; then
             issue_cert "${ok[@]}"
@@ -930,16 +1019,17 @@ ssl_renew() {
 
 ssl_install() {
     local ok_text
-    local -a ok
+    local -a ok want_arr
     [ -x "$NGX_DIR/sbin/nginx" ] || die "nginx do XUI não encontrado em $NGX_DIR."
     ssl_lock
     if [ ${#SSL_IPS[@]} -gt 0 ]; then
         mkdir -p /etc/letsencrypt
-        printf '%s\n' "${SSL_IPS[@]}" > "$IPLIST"
+        printf '%s\n' "${SSL_IPS[@]}" | normalize_ips > "$IPLIST"
         log "Usando somente os IPs informados (lista salva em $IPLIST)."
     else
         rm -f "$IPLIST"
     fi
+    enable_nginx_ipv6 || true
     if [ "$FORCE" = 0 ] && ssl_already_installed; then
         cmp -s "$(readlink -f "$0")" "$SELF" || install -m 755 "$(readlink -f "$0")" "$SELF"
         if enable_http2; then ngx_xui -s reload; fi
@@ -949,7 +1039,8 @@ ssl_install() {
     fi
     install_certbot
     [ -n "$(wanted_ips)" ] || die "nenhum IP público nas interfaces (servidor atrás de NAT?). Informe os IPs: $0 1.2.3.4 ..."
-    ok_text=$(check_ips $(wanted_ips)) || exit 1
+    mapfile -t want_arr < <(wanted_ips)
+    ok_text=$(check_ips "${want_arr[@]}") || exit 1
     mapfile -t ok <<< "$ok_text"
     backup_selfsigned
     write_hook
@@ -958,7 +1049,7 @@ ssl_install() {
     enable_http2 || true
     "$HOOK"
     setup_renewal
-    log "Certificado de IP instalado."
+    log "Certificado de IP instalado (IPv4/IPv6 que responderam na porta 80)."
     ssl_status
 }
 
