@@ -3,7 +3,7 @@
 // > /home/xui/www/heartbeat.php; nano /home/xui/www/heartbeat.php
 // Requer PHP 7.4+ (proc_open com array) e iputils-ping. Sem shell: cada ping é filho direto do PHP,
 // com PID real, saída descartada e kill garantido — nada fica rodando depois da resposta.
-const HEARTBEAT_PROTOCOL_VERSION = '3.8';
+const HEARTBEAT_PROTOCOL_VERSION = '4.0';
 
 // Tetos de proteção: sem eles, um pedido com o segredo vira fork bomb e usa o servidor como refletor de ICMP.
 const HB_MAX_BODY_BYTES = 65536;
@@ -321,6 +321,751 @@ function runPingRound(array $pairs, array $round, $hardStop)
     return ['failed' => $failed, 'errors' => $errors, 'skipped' => $skipped];
 }
 
+// ---------- SSL ----------
+// Certificado em disco, SAN por IP, e o que o nginx está de fato servindo em cada IP.
+// Tudo aqui é aditivo na resposta: painel antigo ignora os campos novos.
+const HB_NGINX_CONF_DIR = '/home/xui/bin/nginx/conf';
+// Teto total dos handshakes locais (loopback, levam ms); o que não couber sai como null.
+const HB_SSL_PROBE_BUDGET_SEC = 3.0;
+const HB_SSL_PROBE_TIMEOUT_SEC = 1.0;
+// O heartbeat roda a cada minuto: handshake que deu certo vale por este tempo, sem repetir.
+// Resultado ruim nunca entra no cache (é retestado a cada pedido) e trocar o certificado invalida tudo.
+const HB_SSL_PROBE_CACHE_SEC = 300;
+const HB_SSL_PROBE_CACHE_FILE = '/home/xui/tmp/hb_ssl_probe.json';
+// Abaixo disto o certificado sai como "expiring" (o de IP da Let's Encrypt dura cerca de 6 dias).
+const HB_SSL_EXPIRING_SEC = 172800;
+
+function hbNormalizeIp($ip)
+{
+    $bin = @inet_pton(trim((string) $ip));
+
+    return $bin === false ? null : inet_ntop($bin);
+}
+
+// Portas de ports/*.conf: com "ssl" (ex.: [443]) ou sem (ex.: [80]).
+function hbListenPorts($wantSsl)
+{
+    $ports = [];
+    foreach ((array) @glob(HB_NGINX_CONF_DIR . '/ports/*.conf') as $file) {
+        $raw = (string) @file_get_contents($file);
+        if (!preg_match_all('/^\s*listen\s+([^;#]+);/mi', $raw, $m)) {
+            continue;
+        }
+        foreach ($m[1] as $args) {
+            if ((bool) preg_match('/\bssl\b/i', $args) !== (bool) $wantSsl) {
+                continue;
+            }
+            $addr = preg_split('/\s+/', trim($args))[0];
+            if (preg_match('/(?:^|:)(\d{1,5})$/', $addr, $pm)) {
+                $ports[(int) $pm[1]] = true;
+            }
+        }
+    }
+    $ports = array_keys($ports);
+    sort($ports);
+
+    return $ports;
+}
+
+function hbSslCertPath()
+{
+    $raw = (string) @file_get_contents(HB_NGINX_CONF_DIR . '/ssl.conf');
+    if (preg_match('/^\s*ssl_certificate\s+([^;\s]+)\s*;/mi', $raw, $m)) {
+        return $m[1][0] === '/' ? $m[1] : HB_NGINX_CONF_DIR . '/' . $m[1];
+    }
+
+    return HB_NGINX_CONF_DIR . '/server.crt';
+}
+
+function hbDnField(array $dn, $field)
+{
+    if (!isset($dn[$field])) {
+        return '';
+    }
+
+    return is_array($dn[$field]) ? implode(' ', $dn[$field]) : (string) $dn[$field];
+}
+
+// Lê o certificado folha do arquivo que o nginx usa. null = sem openssl ou sem certificado legível.
+function hbReadCertFile()
+{
+    if (!function_exists('openssl_x509_parse')) {
+        return null;
+    }
+    $pem = @file_get_contents(hbSslCertPath());
+    if (!is_string($pem) || $pem === '') {
+        return null;
+    }
+    $x509 = @openssl_x509_read($pem); // primeiro bloco do fullchain = folha
+    $info = $x509 ? @openssl_x509_parse($x509) : false;
+    if (!is_array($info)) {
+        return null;
+    }
+
+    $sanIps = [];
+    $sanDns = [];
+    $san = isset($info['extensions']['subjectAltName']) ? (string) $info['extensions']['subjectAltName'] : '';
+    foreach (explode(',', $san) as $entry) {
+        $entry = trim($entry);
+        if (stripos($entry, 'IP Address:') === 0) {
+            $ip = hbNormalizeIp(substr($entry, 11));
+            if ($ip !== null) {
+                $sanIps[$ip] = true;
+            }
+        } elseif (stripos($entry, 'DNS:') === 0) {
+            $sanDns[] = strtolower(substr($entry, 4));
+        }
+    }
+
+    $issuer  = isset($info['issuer']) && is_array($info['issuer']) ? $info['issuer'] : [];
+    $subject = isset($info['subject']) && is_array($info['subject']) ? $info['subject'] : [];
+
+    return [
+        'fingerprint' => strtolower((string) @openssl_x509_fingerprint($x509, 'sha256')),
+        'not_before'  => isset($info['validFrom_time_t']) ? (int) $info['validFrom_time_t'] : 0,
+        'not_after'   => isset($info['validTo_time_t']) ? (int) $info['validTo_time_t'] : 0,
+        'issuer'      => trim(hbDnField($issuer, 'O') . ' ' . hbDnField($issuer, 'CN')),
+        'self_signed' => $issuer == $subject,
+        'san_ips'     => array_keys($sanIps),
+        'san_dns'     => $sanDns,
+    ];
+}
+
+// Handshake TLS local em $ip:$port. Devolve o sha256 do certificado servido; false = a porta recusou ou
+// o TLS falhou na hora; null = estourou o tempo (servidor sobrecarregado), que não prova nada sobre o SSL.
+function hbProbeServedCert($ip, $port)
+{
+    $ctx = stream_context_create(['ssl' => [
+        'capture_peer_cert' => true,
+        'verify_peer'       => false,
+        'verify_peer_name'  => false,
+        'SNI_enabled'       => false,
+    ]]);
+    $host   = strpos($ip, ':') !== false ? '[' . $ip . ']' : $ip;
+    $errno  = 0;
+    $errstr = '';
+    $t0 = microtime(true);
+    $fp = @stream_socket_client('ssl://' . $host . ':' . $port, $errno, $errstr, HB_SSL_PROBE_TIMEOUT_SEC, STREAM_CLIENT_CONNECT, $ctx);
+    if (!is_resource($fp)) {
+        // 110 = ETIMEDOUT; o handshake lento não devolve errno, então o relógio decide.
+        $timedOut = $errno === 110 || (microtime(true) - $t0) >= HB_SSL_PROBE_TIMEOUT_SEC * 0.9;
+
+        return $timedOut ? null : false;
+    }
+    $params = stream_context_get_params($fp);
+    @fclose($fp);
+    if (!isset($params['options']['ssl']['peer_certificate'])) {
+        return false;
+    }
+
+    return strtolower((string) @openssl_x509_fingerprint($params['options']['ssl']['peer_certificate'], 'sha256'));
+}
+
+// Cache dos handshakes bons: [ip => timestamp], válido só para o mesmo certificado e a mesma porta.
+function hbSslProbeCacheLoad($fingerprint, $port)
+{
+    $raw  = @file_get_contents(HB_SSL_PROBE_CACHE_FILE);
+    $data = is_string($raw) ? json_decode($raw, true) : null;
+    if (!is_array($data) || !isset($data['fp'], $data['port'], $data['ok']) || !is_array($data['ok'])
+        || $data['fp'] !== $fingerprint || (int) $data['port'] !== (int) $port) {
+        return [];
+    }
+
+    return $data['ok'];
+}
+
+function hbSslProbeCacheSave($fingerprint, $port, array $ok)
+{
+    $tmp = HB_SSL_PROBE_CACHE_FILE . '.' . getmypid();
+    if (@file_put_contents($tmp, json_encode(['fp' => $fingerprint, 'port' => $port, 'ok' => $ok])) === false) {
+        return;
+    }
+    if (!@rename($tmp, HB_SSL_PROBE_CACHE_FILE)) {
+        @unlink($tmp);
+    }
+}
+
+// Monta o bloco "ssl" da resposta e o estado por IP.
+// ssl_status: ok | no_listener | no_cert | not_in_cert | self_signed | not_yet_valid | expired
+//             | not_serving (a porta SSL não respondeu TLS neste IP) | stale_cert (nginx serve outro
+//             certificado que o do arquivo: faltou reload depois da renovação).
+function hbCollectSsl(array $addrs)
+{
+    $now   = time();
+    $ports = hbListenPorts(true);
+    $cert  = hbReadCertFile();
+
+    $global = null;
+    if ($ports === []) {
+        $global = 'no_listener';
+    } elseif ($cert === null) {
+        $global = 'no_cert';
+    } elseif ($cert['self_signed']) {
+        $global = 'self_signed';
+    } elseif ($now < $cert['not_before']) {
+        $global = 'not_yet_valid';
+    } elseif ($now >= $cert['not_after']) {
+        $global = 'expired';
+    }
+
+    $covered  = $cert !== null ? array_flip($cert['san_ips']) : [];
+    $port     = $ports !== [] ? (in_array(443, $ports, true) ? 443 : $ports[0]) : null;
+    $canProbe = $port !== null && $cert !== null && function_exists('stream_socket_client');
+    $cache    = $canProbe ? hbSslProbeCacheLoad($cert['fingerprint'], $port) : [];
+    $newCache = [];
+    $probeEnd = microtime(true) + HB_SSL_PROBE_BUDGET_SEC;
+
+    $perIp = [];
+    foreach ($addrs as $addr) {
+        $inCert  = isset($covered[hbNormalizeIp($addr)]);
+        $serving = null; // null = não testado
+        $status  = $global !== null ? $global : ($inCert ? 'ok' : 'not_in_cert');
+
+        if ($canProbe) {
+            if (isset($cache[$addr]) && $now - (int) $cache[$addr] < HB_SSL_PROBE_CACHE_SEC && $now >= (int) $cache[$addr]) {
+                $serving = true;
+                $newCache[$addr] = (int) $cache[$addr];
+            } elseif (microtime(true) < $probeEnd) {
+                $served = hbProbeServedCert($addr, $port);
+                if ($served === null) {
+                    // Timeout: fica como não testado; o ssl segue o que o certificado diz.
+                    $serving = null;
+                } elseif ($served === false) {
+                    $serving = false;
+                    if ($status === 'ok') {
+                        $status = 'not_serving';
+                    }
+                } elseif ($served !== $cert['fingerprint']) {
+                    $serving = true;
+                    if ($status === 'ok') {
+                        $status = 'stale_cert';
+                    }
+                } else {
+                    $serving = true;
+                    $newCache[$addr] = $now;
+                }
+            }
+        }
+
+        $perIp[$addr] = [
+            'ssl'         => $status === 'ok',
+            'ssl_status'  => $status,
+            'ssl_in_cert' => $inCert,
+            'ssl_serving' => $serving,
+        ];
+    }
+
+    if ($canProbe && $newCache != $cache) {
+        hbSslProbeCacheSave($cert['fingerprint'], $port, $newCache);
+    }
+
+    $summary = [
+        'enabled' => $ports !== [],
+        'ports'   => $ports,
+        'cert'    => null,
+    ];
+    if ($cert !== null) {
+        $left = $cert['not_after'] - $now;
+        $summary['cert'] = [
+            'issuer'      => $cert['issuer'],
+            'self_signed' => $cert['self_signed'],
+            'not_before'  => $cert['not_before'],
+            'not_after'   => $cert['not_after'],
+            'expires_in'  => $left,
+            'valid'       => $now >= $cert['not_before'] && $left > 0,
+            'expiring'    => $left > 0 && $left < HB_SSL_EXPIRING_SEC,
+            'fingerprint' => $cert['fingerprint'],
+            'san_ips'     => $cert['san_ips'],
+            'san_dns'     => $cert['san_dns'],
+        ];
+    }
+
+    return ['summary' => $summary, 'per_ip' => $perIp];
+}
+
+// ---------- IPv6 ----------
+// Só leitura de /proc: endereços globais públicos, rota padrão e se o nginx escuta em IPv6.
+// Não entra em "ips" (lá é resultado de ping IPv4 por provedor); sai num bloco "ipv6" separado.
+function listPublicIpv6()
+{
+    $found = [];
+    foreach ((array) @file('/proc/net/if_inet6', FILE_IGNORE_NEW_LINES) as $line) {
+        // endereço(32 hex) índice prefixo escopo flags interface — escopo 00 = global.
+        $cols = preg_split('/\s+/', trim((string) $line));
+        if (count($cols) < 6 || $cols[3] !== '00' || !preg_match('/^[0-9a-f]{32}$/i', $cols[0])) {
+            continue;
+        }
+        $addr = @inet_ntop((string) hex2bin($cols[0]));
+        if (!is_string($addr)) {
+            continue;
+        }
+        // Fora ULA (fc00::/7) e faixas reservadas: só o que atende cliente pela internet.
+        if (filter_var($addr, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+            continue;
+        }
+        $found[$addr] = @inet_pton($addr);
+    }
+    asort($found, SORT_STRING); // ordem numérica do endereço
+
+    return array_keys($found);
+}
+
+function hbIpv6HasDefaultRoute()
+{
+    foreach ((array) @file('/proc/net/ipv6_route', FILE_IGNORE_NEW_LINES) as $line) {
+        $cols = preg_split('/\s+/', trim((string) $line));
+        // destino ::/0 numa interface real (a entrada em "lo" é a rota de descarte do kernel).
+        if (count($cols) >= 10 && $cols[1] === '00' && trim($cols[0], '0') === '' && $cols[9] !== 'lo') {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function hbNginxListensIpv6()
+{
+    foreach ((array) @glob(HB_NGINX_CONF_DIR . '/ports/*.conf') as $file) {
+        if (preg_match('/^\s*listen\s+\[/mi', (string) @file_get_contents($file))) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// $sslPerIp = estado de SSL por endereço já calculado por hbCollectSsl (mesmos campos de "ips").
+function hbCollectIpv6(array $addrs, array $sslPerIp)
+{
+    $list = [];
+    $withSsl = 0;
+    foreach ($addrs as $addr) {
+        $entry = ['ip' => $addr] + (isset($sslPerIp[$addr]) ? $sslPerIp[$addr] : []);
+        $withSsl += !empty($entry['ssl']) ? 1 : 0;
+        $list[] = $entry;
+    }
+
+    return [
+        // enabled = tem endereço público E rota de saída; só endereço sem rota não atende ninguém.
+        'enabled'       => $addrs !== [] && hbIpv6HasDefaultRoute(),
+        'count'         => count($addrs),
+        'ssl_count'     => $withSsl,
+        'default_route' => hbIpv6HasDefaultRoute(),
+        'nginx_listen'  => hbNginxListensIpv6(),
+        'addresses'     => $list,
+    ];
+}
+
+// ---------- Saúde do servidor ----------
+// Roda várias vezes por minuto, então nada aqui abre processo: só leitura de /proc e /sys, um statfs por disco
+// e um GET local no stub_status. Taxas (CPU, banda, retransmissão, req/s) saem da diferença entre os
+// contadores desta chamada e os da anterior, guardados em HB_STATE_FILE — sem sleep para medir.
+const HB_STATE_FILE = '/home/xui/tmp/hb_state.json';
+// Janela aceita entre duas amostras; fora dela as taxas saem null (1ª chamada, reboot, painel parado).
+// O painel manda os provedores em lotes: várias chamadas seguidas na mesma rodada. A coleta roda no
+// máximo uma vez neste intervalo; as outras chamadas devolvem o mesmo bloco pronto (um arquivo lido),
+// então todo lote recebe números iguais e as taxas nunca são medidas em janela de poucos segundos.
+const HB_SYSTEM_MIN_INTERVAL_SEC = 30.0;
+const HB_RATE_MIN_SEC = 1.0;
+const HB_RATE_MAX_SEC = 900.0;
+
+function hbStateLoad()
+{
+    $raw  = @file_get_contents(HB_STATE_FILE);
+    $data = is_string($raw) ? json_decode($raw, true) : null;
+
+    return is_array($data) ? $data : [];
+}
+
+function hbStateSave(array $state)
+{
+    $tmp = HB_STATE_FILE . '.' . getmypid();
+    if (@file_put_contents($tmp, json_encode($state)) === false) {
+        return;
+    }
+    if (!@rename($tmp, HB_STATE_FILE)) {
+        @unlink($tmp);
+    }
+}
+
+function hbDiskUsage($path)
+{
+    $total = @disk_total_space($path);
+    $free  = @disk_free_space($path);
+    if (!($total > 0) || $free === false) {
+        return null;
+    }
+
+    return [
+        'total_gb' => round($total / 1073741824, 1),
+        'free_gb'  => round($free / 1073741824, 1),
+        'used_pct' => round(100 - ($free / $total) * 100, 1),
+    ];
+}
+
+// Interface da rota padrão (ex.: bond0).
+function hbDefaultIface()
+{
+    foreach ((array) @file('/proc/net/route', FILE_IGNORE_NEW_LINES) as $line) {
+        $cols = preg_split('/\s+/', trim((string) $line));
+        if (count($cols) >= 8 && $cols[1] === '00000000' && $cols[7] === '00000000'
+            && preg_match('/^[A-Za-z0-9_.:-]+$/', $cols[0])) {
+            return $cols[0];
+        }
+    }
+
+    return null;
+}
+
+// Estado do bond: placa caída deixa o servidor no ar com metade da banda, sem ninguém perceber.
+function hbBondInfo($iface)
+{
+    $raw = @file_get_contents('/proc/net/bonding/' . $iface);
+    if (!is_string($raw) || $raw === '') {
+        return null;
+    }
+    $slaves = [];
+    $chunks = explode('Slave Interface: ', $raw);
+    array_shift($chunks);
+    foreach ($chunks as $chunk) {
+        $slaves[] = [
+            'name'       => trim((string) strtok($chunk, "\n")),
+            'up'         => (bool) preg_match('/^MII Status:\s*up\s*$/mi', $chunk),
+            'speed_mbps' => preg_match('/^Speed:\s*(\d+)/mi', $chunk, $m) ? (int) $m[1] : null,
+        ];
+    }
+    $down = 0;
+    foreach ($slaves as $slave) {
+        $down += $slave['up'] ? 0 : 1;
+    }
+
+    return ['degraded' => $down > 0 || $slaves === [], 'slaves' => $slaves];
+}
+
+// RAID por software. degraded = disco faltando ([U_]) ou array inativo.
+function hbRaidInfo()
+{
+    $lines = @file('/proc/mdstat', FILE_IGNORE_NEW_LINES);
+    if (!is_array($lines)) {
+        return [];
+    }
+    $arrays = [];
+    foreach ($lines as $i => $line) {
+        if (!preg_match('/^(md\S*)\s*:\s*(\S+)(?:\s+\([^)]*\))?\s+(\S+)/', $line, $m)) {
+            continue;
+        }
+        $next = isset($lines[$i + 1]) ? $lines[$i + 1] : '';
+        $missing = preg_match('/\[([U_]+)\]\s*$/', $next, $u) && strpos($u[1], '_') !== false;
+        $arrays[] = [
+            'name'     => $m[1],
+            'level'    => $m[3],
+            'state'    => $m[2],
+            'degraded' => $missing || $m[2] !== 'active',
+        ];
+    }
+
+    return $arrays;
+}
+
+function hbCpuTempC()
+{
+    foreach ((array) @glob('/sys/class/hwmon/hwmon*/name') as $nameFile) {
+        $name = trim((string) @file_get_contents($nameFile));
+        if ($name !== 'k10temp' && $name !== 'coretemp' && $name !== 'zenpower') {
+            continue;
+        }
+        $raw = @file_get_contents(dirname($nameFile) . '/temp1_input');
+        if (is_string($raw) && is_numeric(trim($raw))) {
+            return round(((int) $raw) / 1000, 1);
+        }
+    }
+
+    return null;
+}
+
+// stub_status do nginx pela porta HTTP local (location /nginx_status só aceita 127.0.0.1).
+function hbNginxStatus()
+{
+    $ports = hbListenPorts(false);
+    if ($ports === []) {
+        return null;
+    }
+    $port   = in_array(80, $ports, true) ? 80 : $ports[0];
+    $errno  = 0;
+    $errstr = '';
+    // Local responde em menos de 1 ms; se passar de 0,3 s o nginx está saturado e o campo sai vazio.
+    $fp = @stream_socket_client('tcp://127.0.0.1:' . $port, $errno, $errstr, 0.3);
+    if (!is_resource($fp)) {
+        return null;
+    }
+    stream_set_timeout($fp, 0, 300000);
+    @fwrite($fp, "GET /nginx_status HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    $raw = (string) @stream_get_contents($fp, 4096);
+    @fclose($fp);
+    if (!preg_match('/Active connections:\s*(\d+)/', $raw, $a)
+        || !preg_match('/\n\s*(\d+)\s+(\d+)\s+(\d+)\s*\n/', $raw, $c)
+        || !preg_match('/Reading:\s*(\d+)\s+Writing:\s*(\d+)\s+Waiting:\s*(\d+)/', $raw, $r)) {
+        return null;
+    }
+
+    return [
+        'active'   => (int) $a[1],
+        'reading'  => (int) $r[1],
+        'writing'  => (int) $r[2],
+        'waiting'  => (int) $r[3],
+        'requests' => (int) $c[3],
+    ];
+}
+
+// Conta processos por nome lendo /proc/<pid>/comm (ffmpeg = streams/transcodes rodando agora).
+function hbProcCounts()
+{
+    $counts = ['total' => 0, 'ffmpeg' => 0, 'php_fpm' => 0, 'nginx' => 0];
+    $dir = @opendir('/proc');
+    if (!is_resource($dir)) {
+        return null;
+    }
+    while (($entry = readdir($dir)) !== false) {
+        if (!ctype_digit($entry)) {
+            continue;
+        }
+        $comm = @file_get_contents('/proc/' . $entry . '/comm');
+        if (!is_string($comm)) {
+            continue;
+        }
+        $counts['total']++;
+        $comm = trim($comm);
+        if ($comm === 'ffmpeg') {
+            $counts['ffmpeg']++;
+        } elseif ($comm === 'php-fpm') {
+            $counts['php_fpm']++;
+        } elseif ($comm === 'nginx') {
+            $counts['nginx']++;
+        }
+    }
+    closedir($dir);
+
+    return $counts;
+}
+
+// A versão do nginx só muda quando o binário muda: guarda no estado em vez de rodar "nginx -v" todo minuto.
+function hbNginxVersion(array $prev, array &$next)
+{
+    $bin = '/home/xui/bin/nginx/sbin/nginx';
+    if (!is_executable($bin)) {
+        return null;
+    }
+    $sig = @filemtime($bin) . ':' . @filesize($bin);
+    if (isset($prev['nginx_sig'], $prev['nginx_ver']) && $prev['nginx_sig'] === $sig && is_string($prev['nginx_ver'])) {
+        $next['nginx_sig'] = $sig;
+        $next['nginx_ver'] = $prev['nginx_ver'];
+
+        return $prev['nginx_ver'];
+    }
+    $raw = trim((string) @shell_exec($bin . ' -v 2>&1'));
+    if ($raw !== '' && preg_match('/nginx\/([\d.]+)/', $raw, $m)) {
+        $next['nginx_sig'] = $sig;
+        $next['nginx_ver'] = $m[1];
+
+        return $m[1];
+    }
+
+    return null;
+}
+
+// $prev = amostra da chamada anterior; $next recebe os contadores desta (quem chama grava).
+function hbCollectSystem(array $prev, array &$next)
+{
+    $dt = isset($prev['t']) && is_numeric($prev['t']) ? $next['t'] - (float) $prev['t'] : 0.0;
+    if ($dt < HB_RATE_MIN_SEC || $dt > HB_RATE_MAX_SEC) {
+        $dt = null;
+    }
+    // Diferença de um contador desde a amostra anterior; null se não há amostra ou o contador zerou (reboot).
+    $delta = static function ($key) use ($prev, &$next, $dt) {
+        if ($dt === null || !isset($prev[$key], $next[$key]) || !is_numeric($prev[$key])) {
+            return null;
+        }
+        $d = $next[$key] - $prev[$key];
+
+        return $d < 0 ? null : $d;
+    };
+
+    $sys = [
+        'time'        => time(),
+        'php_version' => PHP_VERSION,
+        'kernel'      => php_uname('r'),
+        // Janela das taxas abaixo (segundos desde a chamada anterior); null = taxas indisponíveis nesta resposta.
+        'sample_sec'  => $dt === null ? null : round($dt, 1),
+    ];
+    $osRelease = (string) @file_get_contents('/etc/os-release');
+    if (preg_match('/^PRETTY_NAME="?([^"\n]+)"?/m', $osRelease, $m)) {
+        $sys['os'] = $m[1];
+    }
+    $sys['reboot_required'] = file_exists('/var/run/reboot-required');
+
+    $load = function_exists('sys_getloadavg') ? @sys_getloadavg() : false;
+    if (is_array($load) && count($load) >= 3) {
+        $sys['load'] = [round($load[0], 2), round($load[1], 2), round($load[2], 2)];
+    }
+    $cpuinfo = (string) @file_get_contents('/proc/cpuinfo');
+    $cpus = $cpuinfo !== '' ? (int) preg_match_all('/^processor\s*:/m', $cpuinfo) : 0;
+    if ($cpus > 0) {
+        $sys['cpus'] = $cpus;
+    }
+    $uptime = (string) @file_get_contents('/proc/uptime');
+    if ($uptime !== '') {
+        $sys['uptime_sec'] = (int) $uptime;
+    }
+
+    // CPU: uso real no intervalo (load sozinho engana em máquina com muitos núcleos).
+    $stat = (string) @file_get_contents('/proc/stat', false, null, 0, 512);
+    if (preg_match('/^cpu\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/', $stat, $c)) {
+        $next['cpu_total']  = (int) $c[1] + (int) $c[2] + (int) $c[3] + (int) $c[4] + (int) $c[5] + (int) $c[6] + (int) $c[7] + (int) $c[8];
+        $next['cpu_idle']   = (int) $c[4];
+        $next['cpu_iowait'] = (int) $c[5];
+        $next['cpu_steal']  = (int) $c[8];
+        $cpu = ['usage_pct' => null, 'iowait_pct' => null, 'steal_pct' => null];
+        $dTotal = $delta('cpu_total');
+        if ($dTotal !== null && $dTotal > 0) {
+            $dIdle = $delta('cpu_idle');
+            $dIo   = $delta('cpu_iowait');
+            $dSt   = $delta('cpu_steal');
+            if ($dIdle !== null && $dIo !== null && $dSt !== null) {
+                $cpu['usage_pct']  = round(max(0, 100 - ($dIdle + $dIo) * 100 / $dTotal), 1);
+                $cpu['iowait_pct'] = round($dIo * 100 / $dTotal, 1);
+                $cpu['steal_pct']  = round($dSt * 100 / $dTotal, 1);
+            }
+        }
+        $temp = hbCpuTempC();
+        if ($temp !== null) {
+            $cpu['temp_c'] = $temp;
+        }
+        $sys['cpu'] = $cpu;
+    }
+
+    $mem = (string) @file_get_contents('/proc/meminfo');
+    if (preg_match('/^MemTotal:\s+(\d+)/m', $mem, $t) && preg_match('/^MemAvailable:\s+(\d+)/m', $mem, $a)) {
+        $sys['mem_total_mb'] = (int) round($t[1] / 1024);
+        $sys['mem_available_mb'] = (int) round($a[1] / 1024);
+        $sys['mem_used_pct'] = $t[1] > 0 ? round(100 - $a[1] * 100 / $t[1], 1) : null;
+    }
+    if (preg_match('/^SwapTotal:\s+(\d+)/m', $mem, $st) && preg_match('/^SwapFree:\s+(\d+)/m', $mem, $sf) && (int) $st[1] > 0) {
+        $sys['swap_total_mb'] = (int) round($st[1] / 1024);
+        $sys['swap_used_mb'] = (int) round(($st[1] - $sf[1]) / 1024);
+    }
+    // Processo morto por falta de memória: total desde o boot e quantos desde a chamada anterior.
+    $vmstat = (string) @file_get_contents('/proc/vmstat');
+    if (preg_match('/^oom_kill\s+(\d+)/m', $vmstat, $o)) {
+        $next['oom'] = (int) $o[1];
+        $sys['oom_kills'] = (int) $o[1];
+        $sys['oom_kills_new'] = $delta('oom');
+    }
+
+    $root = hbDiskUsage('/home/xui');
+    if ($root !== null) {
+        $sys['disk_total_gb'] = $root['total_gb'];
+        $sys['disk_free_gb']  = $root['free_gb'];
+        $sys['disk_used_pct'] = $root['used_pct'];
+    }
+    // tmpfs dos streams cheio = canais param de gravar segmento; o de tmp cheio trava o XUI.
+    $storage = [];
+    foreach (['streams' => '/home/xui/content/streams', 'tmp' => '/home/xui/tmp'] as $label => $path) {
+        $usage = is_dir($path) ? hbDiskUsage($path) : null;
+        if ($usage !== null) {
+            $storage[$label] = $usage;
+        }
+    }
+    if ($storage !== []) {
+        $sys['storage'] = $storage;
+    }
+    $raid = hbRaidInfo();
+    if ($raid !== []) {
+        $sys['raid'] = $raid;
+    }
+
+    // Rede: banda real da interface de saída no intervalo.
+    $iface = hbDefaultIface();
+    if ($iface !== null) {
+        $net = ['iface' => $iface, 'speed_mbps' => null, 'rx_mbps' => null, 'tx_mbps' => null, 'tx_used_pct' => null, 'rx_drop_new' => null, 'errors_new' => null];
+        $speed = trim((string) @file_get_contents('/sys/class/net/' . $iface . '/speed'));
+        if (is_numeric($speed) && (int) $speed > 0) {
+            $net['speed_mbps'] = (int) $speed;
+        }
+        $dev = (string) @file_get_contents('/proc/net/dev');
+        if (preg_match('/^\s*' . preg_quote($iface, '/') . ':\s*(.+)$/m', $dev, $m)) {
+            $cols = preg_split('/\s+/', trim($m[1]));
+            if (count($cols) >= 12) {
+                $next['net_if']   = $iface;
+                $next['net_rx']   = (int) $cols[0];
+                $next['net_tx']   = (int) $cols[8];
+                $next['net_drop'] = (int) $cols[3];
+                $next['net_errs'] = (int) $cols[2] + (int) $cols[10];
+                if (isset($prev['net_if']) && $prev['net_if'] === $iface) {
+                    $dRx = $delta('net_rx');
+                    $dTx = $delta('net_tx');
+                    if ($dRx !== null && $dTx !== null) {
+                        $net['rx_mbps'] = round($dRx * 8 / $dt / 1000000, 1);
+                        $net['tx_mbps'] = round($dTx * 8 / $dt / 1000000, 1);
+                        if ($net['speed_mbps'] !== null) {
+                            $net['tx_used_pct'] = round($net['tx_mbps'] * 100 / $net['speed_mbps'], 1);
+                        }
+                    }
+                    $net['rx_drop_new'] = $delta('net_drop');
+                    $net['errors_new']  = $delta('net_errs');
+                }
+            }
+        }
+        $bond = hbBondInfo($iface);
+        if ($bond !== null) {
+            $net['bond'] = $bond;
+        }
+        $sys['net'] = $net;
+    }
+
+    // TCP: retransmissão alta = cliente travando mesmo com o servidor "online".
+    $snmp = (string) @file_get_contents('/proc/net/snmp');
+    if (preg_match('/^Tcp:\s+(\D.*)\nTcp:\s+(.*)$/m', $snmp, $m)) {
+        $names = preg_split('/\s+/', trim($m[1]));
+        $vals  = preg_split('/\s+/', trim($m[2]));
+        if (count($names) === count($vals)) {
+            $tcpRaw = array_combine($names, $vals);
+            $tcp = ['established' => isset($tcpRaw['CurrEstab']) ? (int) $tcpRaw['CurrEstab'] : null, 'retrans_pct' => null];
+            if (isset($tcpRaw['OutSegs'], $tcpRaw['RetransSegs'])) {
+                $next['tcp_out'] = (int) $tcpRaw['OutSegs'];
+                $next['tcp_retrans'] = (int) $tcpRaw['RetransSegs'];
+                $dOut = $delta('tcp_out');
+                $dRe  = $delta('tcp_retrans');
+                if ($dOut !== null && $dRe !== null && $dOut > 0) {
+                    $tcp['retrans_pct'] = round($dRe * 100 / $dOut, 2);
+                }
+            }
+            $ctCount = @file_get_contents('/proc/sys/net/netfilter/nf_conntrack_count');
+            $ctMax   = @file_get_contents('/proc/sys/net/netfilter/nf_conntrack_max');
+            if (is_string($ctCount) && is_string($ctMax) && (int) $ctMax > 0) {
+                $tcp['conntrack'] = (int) $ctCount;
+                $tcp['conntrack_max'] = (int) $ctMax;
+            }
+            $sys['tcp'] = $tcp;
+        }
+    }
+
+    $ngx = hbNginxStatus();
+    if ($ngx !== null) {
+        $next['ngx_req'] = $ngx['requests'];
+        $dReq = $delta('ngx_req');
+        unset($ngx['requests']);
+        $ngx['req_per_sec'] = $dReq === null ? null : round($dReq / $dt, 1);
+        $sys['nginx'] = $ngx;
+    }
+
+    $procs = hbProcCounts();
+    if ($procs !== null) {
+        $sys['procs'] = $procs;
+    }
+
+    return $sys;
+}
+
 $startedAt = isset($_SERVER['REQUEST_TIME_FLOAT']) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : microtime(true);
 $hardStop  = $startedAt + HB_TOTAL_BUDGET_SEC;
 
@@ -342,11 +1087,38 @@ foreach (listPublicIpv4() as $addr) {
     $byAddr[$addr] = ['failed' => [], 'errors' => []];
 }
 
+// SSL e saúde saem antes dos pings: são rápidos (teto de HB_SSL_PROBE_BUDGET_SEC) e não dependem deles.
+$ipv6Addrs = listPublicIpv6();
+$sslInfo   = hbCollectSsl(array_merge(array_keys($byAddr), $ipv6Addrs));
+$ipv6Info  = hbCollectIpv6($ipv6Addrs, $sslInfo['per_ip']);
+$hbPrev = hbStateLoad();
+$hbNow  = microtime(true);
+$hbAge  = isset($hbPrev['t']) && is_numeric($hbPrev['t']) ? $hbNow - (float) $hbPrev['t'] : null;
+if ($hbAge !== null && $hbAge >= 0 && $hbAge < HB_SYSTEM_MIN_INTERVAL_SEC && isset($hbPrev['system']) && is_array($hbPrev['system'])) {
+    // Outro lote da mesma rodada: reaproveita a coleta, sem tocar em /proc nem regravar o estado.
+    $sysInfo      = $hbPrev['system'];
+    $nginxVersion = isset($hbPrev['nginx_ver']) && is_string($hbPrev['nginx_ver']) ? $hbPrev['nginx_ver'] : null;
+    $sampledAt    = (float) $hbPrev['t'];
+} else {
+    $hbNext       = ['t' => $hbNow];
+    $sysInfo      = hbCollectSystem($hbPrev, $hbNext);
+    $nginxVersion = hbNginxVersion($hbPrev, $hbNext);
+    $sampledAt    = $hbNow;
+    $hbNext['system'] = $sysInfo;
+    hbStateSave($hbNext);
+}
+// time = relógio desta resposta; sampled_at = quando as métricas foram de fato coletadas.
+$sysInfo['time']       = time();
+$sysInfo['sampled_at'] = (int) $sampledAt;
+
 if ($byAddr === []) {
     echo json_encode([
         'heartbeat_version' => HEARTBEAT_PROTOCOL_VERSION,
         'ips'               => [],
         'partial'           => false,
+        'ssl'               => $sslInfo['summary'],
+        'ipv6'              => $ipv6Info,
+        'system'            => $sysInfo,
         'elapsed_ms'        => (int) round((microtime(true) - $startedAt) * 1000),
     ], JSON_UNESCAPED_UNICODE);
     exit;
@@ -388,14 +1160,6 @@ foreach ($errorPairs as $pair) {
     $byAddr[$pair['addr']]['errors'][] = $pair['key'];
 }
 
-$nginxVersion = null;
-if (is_executable('/home/xui/bin/nginx/sbin/nginx')) {
-    $nginxRaw = trim((string) @shell_exec('/home/xui/bin/nginx/sbin/nginx -v 2>&1'));
-    if ($nginxRaw !== '' && preg_match('/nginx\/([\d.]+)/', $nginxRaw, $nginxMatch)) {
-        $nginxVersion = $nginxMatch[1];
-    }
-}
-
 $totalTargets = count($ipServer);
 $response     = [];
 foreach ($byAddr as $addr => $status) {
@@ -421,7 +1185,7 @@ foreach ($byAddr as $addr => $status) {
         'message'          => $message,
         'failed_providers' => $failedProviders,
         'error_providers'  => $errorProviders,
-    ];
+    ] + $sslInfo['per_ip'][$addr];
 }
 
 $payload = [
@@ -429,6 +1193,9 @@ $payload = [
     'ips'               => $response,
     // partial = algum par ficou sem medição por falta de tempo (entra em error_providers, nunca em failed).
     'partial'           => $skipped > 0,
+    'ssl'               => $sslInfo['summary'],
+    'ipv6'              => $ipv6Info,
+    'system'            => $sysInfo,
     'elapsed_ms'        => (int) round((microtime(true) - $startedAt) * 1000),
 ];
 if ($nginxVersion !== null) {
