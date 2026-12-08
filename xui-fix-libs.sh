@@ -119,6 +119,9 @@ IPLIST=/etc/letsencrypt/xui-ip.list   # criado só quando os IPs são informados
 SSL_MAX_IPS=25
 SSL_MAX_IPV6=3
 export PYTHONWARNINGS=ignore
+# LANG=en_US (latin-1) faz o "certbot --help all" quebrar com UnicodeEncodeError e
+# o has_ip_support não acha --ip-address. Força UTF-8 na saída do Python.
+export PYTHONIOENCODING=utf-8
 
 FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1; LLOD_PATCH=1; DISABLE_RTMP=1; CPU_AFFINITY=1; NGINX_UPGRADE=1; FFMPEG_UPGRADE=1
 NGINX_LUA=0; NGINX_GET=$NGINX_URL
