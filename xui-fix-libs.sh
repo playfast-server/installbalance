@@ -1439,57 +1439,38 @@ ssl_install() {
 
 # Liga HTTPS no painel deste servidor. Só o chamador chama isso quando o
 # certificado terminou sem erro.
+# Vai pelo PHP do próprio XUI (www/init.php + XUI::$db), o mesmo caminho que o
+# crons/certbot.php usa para mandar o certificado ao painel. Em balanceador não
+# há cliente mysql e o config.ini fica com usuário/senha vazios (estão
+# criptografados em config/credentials), então ler o config.ini na mão não serve.
 enable_xui_https() {
-    local cfg=$XUI/config/config.ini cnf bin cur
-    local host db port user pass sid
-    ini_val() {
-        local v
-        v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$cfg" | head -n 1 | sed 's/[[:space:]]*$//')
-        v=${v#\"}; v=${v%\"}; v=${v#\'}; v=${v%\'}
-        printf '%s' "$v"
-    }
-    esc() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; printf '%s' "$s"; }
-    [ -f "$cfg" ] || { warn "config.ini ausente — enable_https não foi ligado."; return 0; }
-    host=$(ini_val hostname)
-    db=$(ini_val database)
-    port=$(ini_val port)
-    user=$(ini_val username)
-    pass=$(ini_val password)
-    sid=$(ini_val server_id)
-    [ -n "$port" ] || port=3306
-    [[ "$sid" =~ ^[0-9]+$ ]] || { warn "server_id inválido em $cfg — enable_https não foi ligado."; return 0; }
-    [ -n "$host" ] && [ -n "$db" ] && [ -n "$user" ] || { warn "config.ini sem MySQL — enable_https não foi ligado."; return 0; }
-    if command -v mysql >/dev/null 2>&1; then bin=mysql
-    elif command -v mariadb >/dev/null 2>&1; then bin=mariadb
-    else warn "cliente mysql ausente — enable_https não foi ligado."; return 0
-    fi
-    cnf=$(mktemp)
-    chmod 600 "$cnf"
-    printf '%s\n' '[client]' \
-        "host=\"$(esc "$host")\"" "port=$port" "user=\"$(esc "$user")\"" \
-        "password=\"$(esc "$pass")\"" "database=\"$(esc "$db")\"" > "$cnf"
-    cur=$("$bin" --defaults-extra-file="$cnf" -N -B -e "SELECT enable_https FROM servers WHERE id=${sid}" 2>/dev/null) || {
-        rm -f "$cnf"
-        warn "não li enable_https do servidor $sid — nada foi alterado."
-        return 0
-    }
-    if [ -z "$cur" ]; then
-        rm -f "$cnf"
-        warn "servidor $sid não está na tabela servers — enable_https não foi ligado."
-        return 0
-    fi
-    if [ "$cur" = "1" ]; then
-        rm -f "$cnf"
-        log "enable_https já é 1 no servidor $sid."
-        return 0
-    fi
-    if "$bin" --defaults-extra-file="$cnf" -e "UPDATE servers SET enable_https=1 WHERE id=${sid}"; then
-        log "enable_https=1 no servidor $sid."
-        NEED_RESTART=1
-    else
-        warn "não consegui gravar enable_https=1 no servidor $sid."
-    fi
-    rm -f "$cnf"
+    local out res
+    [ -f "$XUI/www/init.php" ] || { warn "www/init.php ausente — enable_https não foi ligado."; return 0; }
+    out=$(cd "$XUI" && timeout 60 runuser -u xui -- env XUI_HOME="$XUI" "$PHP_BIN" 2>/dev/null <<'EOF'
+<?php
+require getenv('XUI_HOME') . '/www/init.php';
+$db = class_exists('XUI') ? XUI::$db : null;
+if (!is_object($db) || !defined('SERVER_ID')) { echo "XUIFIX:NODB\n"; exit; }
+$id = (int) SERVER_ID;
+$db->query("SELECT `enable_https` FROM `servers` WHERE `id` = ?;", $id);
+$row = $db->get_row();
+if (!is_array($row) || !array_key_exists('enable_https', $row)) { echo "XUIFIX:NOROW:$id\n"; exit; }
+if ((int) $row['enable_https'] === 1) { echo "XUIFIX:ALREADY:$id\n"; exit; }
+$db->query("UPDATE `servers` SET `enable_https` = 1 WHERE `id` = ?;", $id);
+$db->query("SELECT `enable_https` FROM `servers` WHERE `id` = ?;", $id);
+$row = $db->get_row();
+echo (is_array($row) && (int) $row['enable_https'] === 1) ? "XUIFIX:ON:$id\n" : "XUIFIX:FAIL:$id\n";
+EOF
+    ) || true
+    res=$(printf '%s\n' "$out" | grep -o 'XUIFIX:[A-Z]*:\?[0-9]*' | tail -n 1 || true)
+    case "$res" in
+        XUIFIX:ON:*)      log "enable_https=1 no servidor ${res##*:} (HTTPS ativo no XUI)."; NEED_RESTART=1 ;;
+        XUIFIX:ALREADY:*) log "enable_https já é 1 no servidor ${res##*:}." ;;
+        XUIFIX:NOROW:*)   warn "servidor ${res##*:} não está na tabela servers — enable_https não foi ligado." ;;
+        XUIFIX:FAIL:*)    warn "não consegui gravar enable_https=1 no servidor ${res##*:}." ;;
+        *)                warn "o PHP do XUI não conectou no banco — enable_https não foi ligado. Ative o HTTPS do servidor no painel." ;;
+    esac
+    return 0
 }
 
 if [ "$MODE" != install ] && [ ${#SSL_IPS[@]} -gt 0 ]; then
