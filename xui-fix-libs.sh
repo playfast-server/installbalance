@@ -18,9 +18,9 @@
 # SSH sem banir o IP do MySQL, corrige o service, reinicia o XUI e emite o
 # certificado Let's Encrypt dos IPs públicos (válido ~6 dias; o timer renova sozinho
 # a cada 6 horas). No máximo 25 IPs no certificado. Se houver IPv6, os 3 primeiros
-# entram nessa conta e o restante é IPv4; os outros IPv6 ficam sem SSL. Mais de
-# 25 IPs: a instalação pergunta quais entram no SSL. No final, lista os IPv6
-# que ficaram com SSL.
+# entram nessa conta e o restante é IPv4; os outros IPv6 ficam sem SSL. A lista
+# de escolha só aparece se IPv4 + esses 3 IPv6 passarem de 25, e só dá para
+# marcar IPv4. No final, lista os IPv6 que ficaram com SSL.
 # enable_https=1 neste servidor só se o certificado terminar sem erro.
 # O nginx escuta em IPv6 por padrão (ports/ipv6.conf, listen [::]).
 #
@@ -961,28 +961,39 @@ fi   # fim da instalação; renew/status não passam daqui
 # 13) Certificado por último, para uma falha aqui não impedir o que já rodou acima.
 #     select_cert_ips / enable_nginx_ipv6 já definidos no início da instalação.
 
-# Mais de 25 IPs: pergunta quais entram (números da lista, ou o próprio IP).
-# Grava a escolha em IPLIST para o renew não perguntar. Sem terminal, aborta.
-# Até 25 IPs no total e no máximo 3 IPv6. Linha vazia cancela o SSL.
+# A lista só aparece se IPv4 + até 3 IPv6 passarem de 25. IPv6 a mais não
+# conta. A pessoa marca só IPv4; os 3 IPv6 entram sozinhos e são gravados
+# junto, para o renew não perguntar. Linha vazia cancela o SSL.
 prompt_ssl_ips_if_needed() {
-    local -a all=() chosen=()
-    local ans tok ip c x n nv6 found dup
+    local -a all=() v4=() v6=() chosen=()
+    local ans tok ip x n found dup take6 room4
     if [ -s "$IPLIST" ]; then
         mapfile -t all < <(compress_ips_keep_order < "$IPLIST")
     else
         mapfile -t all < <({ server_ips4; server_ips6; } | compress_ips_keep_order)
     fi
-    [ ${#all[@]} -gt "$SSL_MAX_IPS" ] || return 0
+    for ip in "${all[@]+"${all[@]}"}"; do
+        if [[ "$ip" == *:* ]]; then v6+=("$ip"); else v4+=("$ip"); fi
+    done
+    take6=${#v6[@]}
+    [ "$take6" -gt "$SSL_MAX_IPV6" ] && take6=$SSL_MAX_IPV6
+    room4=$((SSL_MAX_IPS - take6))
+    [ $((${#v4[@]} + take6)) -gt "$SSL_MAX_IPS" ] || return 0
     if [ ! -r /dev/tty ]; then
-        warn "há ${#all[@]} IPs; o certificado aceita no máximo $SSL_MAX_IPS. Sem terminal para escolher. SSL abortado."
+        warn "há ${#v4[@]} IPv4 + $take6 IPv6; o certificado aceita no máximo $SSL_MAX_IPS. Sem terminal para escolher. SSL abortado."
         return 1
     fi
     echo
-    echo "Há ${#all[@]} IPs. O certificado aceita no máximo $SSL_MAX_IPS (no máximo $SSL_MAX_IPV6 IPv6)."
-    echo "Digite os números dos que devem ter SSL, separados por espaço ou vírgula."
-    echo "Linha vazia cancela o SSL."
+    if [ "$take6" -gt 0 ]; then
+        echo "Há ${#v4[@]} IPv4. Os $take6 primeiros IPv6 entram sozinhos e ocupam vaga."
+        echo "Escolha até $room4 IPv4. O certificado aceita no máximo $SSL_MAX_IPS no total."
+    else
+        echo "Há ${#v4[@]} IPv4. O certificado aceita no máximo $SSL_MAX_IPS."
+        echo "Escolha até $room4."
+    fi
+    echo "Digite os números, separados por espaço ou vírgula. Linha vazia cancela o SSL."
     n=1
-    for ip in "${all[@]}"; do
+    for ip in "${v4[@]}"; do
         printf '  %3d) %s\n' "$n" "$ip"
         n=$((n + 1))
     done
@@ -1001,21 +1012,21 @@ prompt_ssl_ips_if_needed() {
         for tok in ${ans//,/ }; do
             [ -n "$tok" ] || continue
             if [[ "$tok" =~ ^[0-9]+$ ]]; then
-                if [ "$((10#$tok))" -lt 1 ] || [ "$((10#$tok))" -gt ${#all[@]} ]; then
+                if [ "$((10#$tok))" -lt 1 ] || [ "$((10#$tok))" -gt ${#v4[@]} ]; then
                     echo "Número $tok fora da lista. Tente de novo."
                     chosen=()
                     break
                 fi
-                ip="${all[$((10#$tok - 1))]}"
+                ip="${v4[$((10#$tok - 1))]}"
             else
                 ip=$(printf '%s\n' "$tok" | compress_ips_keep_order)
-                if [ -z "$ip" ]; then
-                    echo "$tok não é um IP. Tente de novo."
+                if [ -z "$ip" ] || [[ "$ip" == *:* ]]; then
+                    echo "Só dá para escolher IPv4. Tente de novo."
                     chosen=()
                     break
                 fi
                 found=0
-                for x in "${all[@]}"; do
+                for x in "${v4[@]}"; do
                     [ "$x" = "$ip" ] && found=1 && break
                 done
                 if [ "$found" = 0 ]; then
@@ -1033,23 +1044,23 @@ prompt_ssl_ips_if_needed() {
         done
         set +f
         [ ${#chosen[@]} -gt 0 ] || continue
-        nv6=0
-        for ip in "${chosen[@]}"; do
-            [[ "$ip" == *:* ]] && nv6=$((nv6 + 1))
-        done
-        if [ ${#chosen[@]} -gt "$SSL_MAX_IPS" ]; then
-            echo "São ${#chosen[@]} IPs; o máximo é $SSL_MAX_IPS. Tente de novo."
-            continue
-        fi
-        if [ "$nv6" -gt "$SSL_MAX_IPV6" ]; then
-            echo "São $nv6 IPv6; o máximo é $SSL_MAX_IPV6. Tente de novo."
+        if [ ${#chosen[@]} -gt "$room4" ]; then
+            if [ "$take6" -gt 0 ]; then
+                echo "São ${#chosen[@]} IPv4; cabem $room4 porque $take6 IPv6 já entram. Tente de novo."
+            else
+                echo "São ${#chosen[@]} IPv4; o máximo é $room4. Tente de novo."
+            fi
             continue
         fi
         mkdir -p "$(dirname "$IPLIST")"
-        printf '%s\n' "${chosen[@]}" > "$IPLIST"
+        {
+            printf '%s\n' "${chosen[@]}"
+            if [ "$take6" -gt 0 ]; then printf '%s\n' "${v6[@]:0:$take6}"; fi
+        } > "$IPLIST"
         SSL_WANT_READY=0
-        log "SSL nestes ${#chosen[@]} IP(s), gravados em $IPLIST:"
+        log "SSL em ${#chosen[@]} IPv4 + $take6 IPv6, gravados em $IPLIST:"
         printf '    %s\n' "${chosen[@]}"
+        if [ "$take6" -gt 0 ]; then printf '    %s\n' "${v6[@]:0:$take6}"; fi
         return 0
     done
 }
