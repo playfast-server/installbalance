@@ -24,14 +24,14 @@
 # enable_https=1 neste servidor só se o certificado terminar sem erro.
 # O nginx escuta em IPv6 por padrão (ports/ipv6.conf, listen [::]).
 #
-# Uso:  sudo ./xui-fix-libs.sh            (pede y; depois pergunta se quer o SSL)
+# Uso:  sudo ./xui-fix-libs.sh            (Enter vale y; no nginx com Lua, Enter vale n)
 #       sudo ./xui-fix-libs.sh 1.2.3.4    (certificado só para os IPs informados)
 #       sudo ./xui-fix-libs.sh renew      (só o certificado: é o que o timer chama)
 #       sudo ./xui-fix-libs.sh status
-#   Na instalação pergunta (vale y ou Y):
-#     1) continuar com libs/nginx/fail2ban/etc.
-#     2) nginx com Lua, ou o 1.30.8 normal se não digitar y (pula se --no-nginx).
-#     3) instalar o certificado Let's Encrypt dos IPs (pula se --no-ssl).
+#   Na instalação pergunta (y/Y sim, n/N não; Enter usa o padrão):
+#     1) continuar — padrão y.
+#     2) nginx com Lua — padrão n, o 1.30.8 normal (pula se --no-nginx).
+#     3) certificado Let's Encrypt — padrão y (pula se --no-ssl).
 #   (padrão)          corrige os "[ ... ]]" de /home/xui/service, comenta a linha que
 #                     inicia o nginx_rtmp, remove a chave inválida ExecRestart da unit
 #                     systemd e tira a permissão de execução da unit. O xuione só é
@@ -330,42 +330,58 @@ enable_nginx_ipv6() {
 # renew e status não entram aqui. O certificado fica no final do arquivo.
 if [ "$MODE" = install ]; then
 
-# Perguntas no começo: seguir, nginx com Lua ou o normal, e o SSL no final.
-# renew/status/timer não passam por aqui. Resposta válida: y ou Y.
+# Perguntas no começo. y/Y sim, n/N não. Enter usa o padrão: y, menos o Lua (n).
+# renew/status/timer não passam por aqui.
 said_yes() { [ "${1:-}" = "y" ] || [ "${1:-}" = "Y" ]; }
-[ -r /dev/tty ] || die "Instalação precisa de terminal (perguntas y/Y). Use: $0 renew|status"
+said_no()  { [ "${1:-}" = "n" ] || [ "${1:-}" = "N" ]; }
+[ -r /dev/tty ] || die "Instalação precisa de terminal (perguntas y/n). Use: $0 renew|status"
 echo
 echo "Vai aplicar as correções do XUI (libs, nginx, fail2ban, etc.)."
-echo -n "Digite y para continuar: "
-read -r _ans </dev/tty || true
-said_yes "$_ans" || die "Cancelado (não digitou y)."
+while true; do
+  echo -n "Continuar? [Y/n]: "
+  read -r _ans </dev/tty || true
+  if [ -z "${_ans:-}" ] || said_yes "$_ans"; then break; fi
+  said_no "$_ans" && die "Cancelado."
+  echo "Responda y ou n."
+done
 if [ "$NGINX_UPGRADE" = 1 ]; then
   echo
-  echo "Nginx: y instala o $NGINX_VER com Lua (lualib). Qualquer outra resposta instala o $NGINX_VER normal."
-  echo "É um ou o outro."
-  echo -n "Digite y para o nginx com Lua: "
-  read -r _ans </dev/tty || true
-  if said_yes "$_ans"; then
-    NGINX_LUA=1
-    NGINX_GET=$NGINX_LUA_URL
-    log "Nginx com Lua será instalado."
-  else
-    log "Nginx normal $NGINX_VER será instalado."
-  fi
+  echo "Nginx com Lua (lualib) ou o $NGINX_VER normal. É um ou o outro."
+  while true; do
+    echo -n "Instalar o nginx com Lua? [y/N]: "
+    read -r _ans </dev/tty || true
+    if [ -z "${_ans:-}" ] || said_no "$_ans"; then
+      log "Nginx normal $NGINX_VER será instalado."
+      break
+    fi
+    if said_yes "$_ans"; then
+      NGINX_LUA=1
+      NGINX_GET=$NGINX_LUA_URL
+      log "Nginx com Lua será instalado."
+      break
+    fi
+    echo "Responda y ou n."
+  done
 else
   log "Troca de nginx desligada (--no-nginx)."
 fi
 if [ "$SSL" = 1 ]; then
   echo
   echo "Depois disso, instalar o certificado Let's Encrypt nos IPs públicos (e HTTP/2)?"
-  echo -n "Digite y para instalar o SSL: "
-  read -r _ans </dev/tty || true
-  if said_yes "$_ans"; then
-    log "SSL será instalado ao final."
-  else
-    SSL=0
-    log "SSL pulado (não digitou y)."
-  fi
+  while true; do
+    echo -n "Instalar o SSL? [Y/n]: "
+    read -r _ans </dev/tty || true
+    if [ -z "${_ans:-}" ] || said_yes "$_ans"; then
+      log "SSL será instalado ao final."
+      break
+    fi
+    if said_no "$_ans"; then
+      SSL=0
+      log "SSL pulado."
+      break
+    fi
+    echo "Responda y ou n."
+  done
 else
   log "SSL desligado (--no-ssl)."
 fi
