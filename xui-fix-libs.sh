@@ -121,6 +121,7 @@ SSL_MAX_IPV6=3
 export PYTHONWARNINGS=ignore
 
 FIX_SERVICE=1; RESTART=1; REDIS_PATCH=1; LLOD_PATCH=1; DISABLE_RTMP=1; CPU_AFFINITY=1; NGINX_UPGRADE=1; FFMPEG_UPGRADE=1
+NGINX_LUA=0; NGINX_GET=$NGINX_URL
 SSL=1; FORCE=0; LLOD_FORCE=0; MODE=install
 NEED_RESTART=0; NEED_LD=0
 SSL_IPS=()
@@ -329,7 +330,7 @@ enable_nginx_ipv6() {
 # renew e status não entram aqui. O certificado fica no final do arquivo.
 if [ "$MODE" = install ]; then
 
-# Duas perguntas: 1) seguir com o script  2) colocar o SSL no final.
+# Perguntas no começo: seguir, nginx com Lua ou o normal, e o SSL no final.
 # renew/status/timer não passam por aqui. Resposta válida: exatamente SIM.
 [ -r /dev/tty ] || die "Instalação precisa de terminal (perguntas SIM). Use: $0 renew|status"
 echo
@@ -337,6 +338,22 @@ echo "Vai aplicar as correções do XUI (libs, nginx, fail2ban, etc.)."
 echo -n "Digite SIM para continuar: "
 read -r _ans </dev/tty || true
 [ "$_ans" = "SIM" ] || die "Cancelado (não digitou SIM)."
+if [ "$NGINX_UPGRADE" = 1 ]; then
+  echo
+  echo "Nginx: SIM instala o $NGINX_VER com Lua (lualib). Qualquer outra resposta instala o $NGINX_VER normal."
+  echo "É um ou o outro."
+  echo -n "Digite SIM para o nginx com Lua: "
+  read -r _ans </dev/tty || true
+  if [ "$_ans" = "SIM" ]; then
+    NGINX_LUA=1
+    NGINX_GET=$NGINX_LUA_URL
+    log "Nginx com Lua será instalado."
+  else
+    log "Nginx normal $NGINX_VER será instalado."
+  fi
+else
+  log "Troca de nginx desligada (--no-nginx)."
+fi
 if [ "$SSL" = 1 ]; then
   echo
   echo "Depois disso, instalar o certificado Let's Encrypt nos IPs públicos (e HTTP/2)?"
@@ -578,7 +595,7 @@ if [ $FIX_SERVICE = 1 ]; then
   fi
 fi
 
-# 7b) Troca o nginx embutido. Pergunta: Lua (binário + lualib) ou o 1.30.8 normal.
+# 7b) Troca o nginx embutido. A escolha (Lua ou o normal) foi feita no começo.
 #     Um ou o outro. O binário antigo vira nginx_bk. O processo no ar só passa a
 #     usar o novo no restart do final (ou no próximo start, com --no-restart).
 #     Obs.: o nginx do XUI dá segfault se rodado como root — sempre usar "sudo -u xui".
@@ -589,15 +606,6 @@ nginx_ver() { sudo -u xui "$NGX" -v 2>&1 || true; }
 nginx_has_lua() { sudo -u xui "$NGX" -V 2>&1 | grep -i 'lua' >/dev/null; }
 if [ $NGINX_UPGRADE = 1 ] && [ -e "$NGX" ]; then
   log "nginx antes: $(nginx_ver)"
-  echo
-  echo "Nginx: SIM instala o $NGINX_VER com Lua (lualib). Qualquer outra resposta instala o $NGINX_VER normal."
-  echo "É um ou o outro."
-  echo -n "Digite SIM para o nginx com Lua: "
-  read -r _ngx </dev/tty || true
-  if [ "${_ngx:-}" = "SIM" ]; then NGINX_LUA=1; NGINX_GET=$NGINX_LUA_URL
-  else NGINX_LUA=0; NGINX_GET=$NGINX_URL
-  fi
-  unset _ngx
   _same=0
   if nginx_ver | grep -Eq "nginx/${NGINX_VER//./\\.}([^0-9]|$)"; then
     if [ "$NGINX_LUA" = 1 ] && nginx_has_lua && [ -d "$NGX_SBIN/lualib" ]; then _same=1
