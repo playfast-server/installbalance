@@ -24,13 +24,13 @@
 # enable_https=1 neste servidor só se o certificado terminar sem erro.
 # O nginx escuta em IPv6 por padrão (ports/ipv6.conf, listen [::]).
 #
-# Uso:  sudo ./xui-fix-libs.sh            (pede SIM; depois pergunta se quer o SSL)
+# Uso:  sudo ./xui-fix-libs.sh            (pede y; depois pergunta se quer o SSL)
 #       sudo ./xui-fix-libs.sh 1.2.3.4    (certificado só para os IPs informados)
 #       sudo ./xui-fix-libs.sh renew      (só o certificado: é o que o timer chama)
 #       sudo ./xui-fix-libs.sh status
-#   Na instalação pergunta (só Digite SIM conta como sim):
+#   Na instalação pergunta (vale y ou Y):
 #     1) continuar com libs/nginx/fail2ban/etc.
-#     2) nginx com Lua, ou o 1.30.8 normal se não digitar SIM (pula se --no-nginx).
+#     2) nginx com Lua, ou o 1.30.8 normal se não digitar y (pula se --no-nginx).
 #     3) instalar o certificado Let's Encrypt dos IPs (pula se --no-ssl).
 #   (padrão)          corrige os "[ ... ]]" de /home/xui/service, comenta a linha que
 #                     inicia o nginx_rtmp, remove a chave inválida ExecRestart da unit
@@ -331,20 +331,21 @@ enable_nginx_ipv6() {
 if [ "$MODE" = install ]; then
 
 # Perguntas no começo: seguir, nginx com Lua ou o normal, e o SSL no final.
-# renew/status/timer não passam por aqui. Resposta válida: exatamente SIM.
-[ -r /dev/tty ] || die "Instalação precisa de terminal (perguntas SIM). Use: $0 renew|status"
+# renew/status/timer não passam por aqui. Resposta válida: y ou Y.
+said_yes() { [ "${1:-}" = "y" ] || [ "${1:-}" = "Y" ]; }
+[ -r /dev/tty ] || die "Instalação precisa de terminal (perguntas y/Y). Use: $0 renew|status"
 echo
 echo "Vai aplicar as correções do XUI (libs, nginx, fail2ban, etc.)."
-echo -n "Digite SIM para continuar: "
+echo -n "Digite y para continuar: "
 read -r _ans </dev/tty || true
-[ "$_ans" = "SIM" ] || die "Cancelado (não digitou SIM)."
+said_yes "$_ans" || die "Cancelado (não digitou y)."
 if [ "$NGINX_UPGRADE" = 1 ]; then
   echo
-  echo "Nginx: SIM instala o $NGINX_VER com Lua (lualib). Qualquer outra resposta instala o $NGINX_VER normal."
+  echo "Nginx: y instala o $NGINX_VER com Lua (lualib). Qualquer outra resposta instala o $NGINX_VER normal."
   echo "É um ou o outro."
-  echo -n "Digite SIM para o nginx com Lua: "
+  echo -n "Digite y para o nginx com Lua: "
   read -r _ans </dev/tty || true
-  if [ "$_ans" = "SIM" ]; then
+  if said_yes "$_ans"; then
     NGINX_LUA=1
     NGINX_GET=$NGINX_LUA_URL
     log "Nginx com Lua será instalado."
@@ -357,13 +358,13 @@ fi
 if [ "$SSL" = 1 ]; then
   echo
   echo "Depois disso, instalar o certificado Let's Encrypt nos IPs públicos (e HTTP/2)?"
-  echo -n "Digite SIM para instalar o SSL: "
+  echo -n "Digite y para instalar o SSL: "
   read -r _ans </dev/tty || true
-  if [ "$_ans" = "SIM" ]; then
+  if said_yes "$_ans"; then
     log "SSL será instalado ao final."
   else
     SSL=0
-    log "SSL pulado (não digitou SIM)."
+    log "SSL pulado (não digitou y)."
   fi
 else
   log "SSL desligado (--no-ssl)."
