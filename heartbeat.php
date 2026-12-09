@@ -3,7 +3,7 @@
 // > /home/xui/www/heartbeat.php; nano /home/xui/www/heartbeat.php
 // Requer PHP 7.4+ (proc_open com array) e iputils-ping. Sem shell: cada ping é filho direto do PHP,
 // com PID real, saída descartada e kill garantido — nada fica rodando depois da resposta.
-const HEARTBEAT_PROTOCOL_VERSION = '4.1';
+const HEARTBEAT_PROTOCOL_VERSION = '4.2';
 
 // Tetos de proteção: sem eles, um pedido com o segredo vira fork bomb e usa o servidor como refletor de ICMP.
 const HB_MAX_BODY_BYTES = 65536;
@@ -334,6 +334,10 @@ const HB_SSL_PROBE_CACHE_SEC = 300;
 const HB_SSL_PROBE_CACHE_FILE = '/home/xui/tmp/hb_ssl_probe.json';
 // Abaixo disto o certificado sai como "expiring" (o de IP da Let's Encrypt dura cerca de 6 dias).
 const HB_SSL_EXPIRING_SEC = 172800;
+// Nginx e certificado não mudam a cada minuto. Uma hora, neste arquivo, sem depender do painel.
+// Trocar o .conf ou o certificado muda o carimbo e invalida na hora — não espera a hora acabar.
+const HB_STABLE_SEC = 3600;
+const HB_STABLE_FILE = '/home/xui/tmp/hb_stable.json';
 
 function hbNormalizeIp($ip)
 {
@@ -343,7 +347,7 @@ function hbNormalizeIp($ip)
 }
 
 // Portas de ports/*.conf: com "ssl" (ex.: [443]) ou sem (ex.: [80]).
-function hbListenPorts($wantSsl)
+function hbScanListenPorts($wantSsl)
 {
     $ports = [];
     foreach ((array) @glob(HB_NGINX_CONF_DIR . '/ports/*.conf') as $file) {
@@ -387,7 +391,7 @@ function hbDnField(array $dn, $field)
 }
 
 // Lê o certificado folha do arquivo que o nginx usa. null = sem openssl ou sem certificado legível.
-function hbReadCertFile()
+function hbScanCertFile()
 {
     if (!function_exists('openssl_x509_parse')) {
         return null;
@@ -569,14 +573,9 @@ function hbCollectSsl(array $addrs)
         $summary['cert'] = [
             'issuer'      => $cert['issuer'],
             'self_signed' => $cert['self_signed'],
-            'not_before'  => $cert['not_before'],
-            'not_after'   => $cert['not_after'],
             'expires_in'  => $left,
             'valid'       => $now >= $cert['not_before'] && $left > 0,
             'expiring'    => $left > 0 && $left < HB_SSL_EXPIRING_SEC,
-            'fingerprint' => $cert['fingerprint'],
-            'san_ips'     => $cert['san_ips'],
-            'san_dns'     => $cert['san_dns'],
         ];
     }
 
@@ -623,7 +622,7 @@ function hbIpv6HasDefaultRoute()
     return false;
 }
 
-function hbNginxListensIpv6()
+function hbScanNginxIpv6()
 {
     foreach ((array) @glob(HB_NGINX_CONF_DIR . '/ports/*.conf') as $file) {
         if (preg_match('/^\s*listen\s+\[/mi', (string) @file_get_contents($file))) {
@@ -637,29 +636,26 @@ function hbNginxListensIpv6()
 // $sslPerIp = estado de SSL por endereço já calculado por hbCollectSsl (mesmos campos de "ips").
 function hbCollectIpv6(array $addrs, array $sslPerIp)
 {
-    $list = [];
     $withSsl = 0;
     foreach ($addrs as $addr) {
-        $entry = ['ip' => $addr] + (isset($sslPerIp[$addr]) ? $sslPerIp[$addr] : []);
-        $withSsl += !empty($entry['ssl']) ? 1 : 0;
-        $list[] = $entry;
+        $withSsl += !empty($sslPerIp[$addr]['ssl']) ? 1 : 0;
     }
+    $route = hbIpv6HasDefaultRoute();
 
     return [
         // enabled = tem endereço público E rota de saída; só endereço sem rota não atende ninguém.
-        'enabled'       => $addrs !== [] && hbIpv6HasDefaultRoute(),
+        'enabled'       => $addrs !== [] && $route,
         'count'         => count($addrs),
         'ssl_count'     => $withSsl,
-        'default_route' => hbIpv6HasDefaultRoute(),
+        'default_route' => $route,
         'nginx_listen'  => hbNginxListensIpv6(),
-        'addresses'     => $list,
     ];
 }
 
 // ---------- QUIC / HTTP/3 ----------
 // Portas com "listen ... quic" na configuração ativa do nginx. O listen de QUIC fica em custom.conf
 // (o XUI regenera ports/*.conf), então olha os .conf da raiz e de ports/; linha comentada não conta.
-function hbQuicPorts()
+function hbScanQuicPorts()
 {
     $ports = [];
     $files = array_merge((array) @glob(HB_NGINX_CONF_DIR . '/*.conf'), (array) @glob(HB_NGINX_CONF_DIR . '/ports/*.conf'));
@@ -700,7 +696,7 @@ function hbUdpPortBound($port)
 }
 
 // O padrão do servidor é HTTP/2 no SSL: "http2 on;" ou o parâmetro antigo "listen ... http2".
-function hbNginxHttp2()
+function hbScanNginxHttp2()
 {
     $files = array_merge((array) @glob(HB_NGINX_CONF_DIR . '/*.conf'), (array) @glob(HB_NGINX_CONF_DIR . '/ports/*.conf'));
     foreach ($files as $file) {
@@ -713,29 +709,41 @@ function hbNginxHttp2()
     return false;
 }
 
+function hbScanAltSvc()
+{
+    foreach ((array) @glob(HB_NGINX_CONF_DIR . '/*.conf') as $file) {
+        if (preg_match('/^\s*add_header\s+Alt-Svc\s+[^;]*\bh3\b/mi', (string) @file_get_contents($file))) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function hbScanUdpBound(array $ports)
+{
+    $listening = [];
+    foreach ($ports as $port) {
+        if (hbUdpPortBound($port)) {
+            $listening[] = (int) $port;
+        }
+    }
+    sort($listening);
+
+    return $listening;
+}
+
 // QUIC NÃO deve ficar ligado (o padrão é HTTP/2 no SSL): este bloco existe para o painel avisar e alguém desativar.
 // enabled = o nginx está de fato escutando em UDP: nas portas com "listen ... quic" ou nas portas SSL
 //           (pega também o QUIC que saiu da configuração mas continua no ar por falta de reload).
 // configured = ainda há "listen ... quic" na configuração. alert = qualquer um dos dois: tem o que desativar.
-// $supported = binário compilado com HTTP/3 (null se desconhecido).
+// Portas, Alt-Svc e UDP vêm do cache de uma hora (hbStableFacts). $supported = binário com HTTP/3, ou null.
 function hbCollectQuic($supported)
 {
-    $ports     = hbQuicPorts();
-    $listening = [];
-    foreach (array_unique(array_merge($ports, hbListenPorts(true))) as $port) {
-        if (hbUdpPortBound($port)) {
-            $listening[] = $port;
-        }
-    }
-    sort($listening);
-    // Sem Alt-Svc o cliente nunca descobre o HTTP/3 e continua em TCP.
-    $altSvc = false;
-    foreach ((array) @glob(HB_NGINX_CONF_DIR . '/*.conf') as $file) {
-        if (preg_match('/^\s*add_header\s+Alt-Svc\s+[^;]*\bh3\b/mi', (string) @file_get_contents($file))) {
-            $altSvc = true;
-            break;
-        }
-    }
+    $facts     = hbStableFacts();
+    $ports     = $facts['quic_ports'];
+    $listening = $facts['udp_ports'];
+    $altSvc    = !empty($facts['alt_svc']);
 
     return [
         'enabled'         => $listening !== [],
@@ -826,12 +834,19 @@ function hbBondInfo($iface)
             'speed_mbps' => preg_match('/^Speed:\s*(\d+)/mi', $chunk, $m) ? (int) $m[1] : null,
         ];
     }
-    $down = 0;
+    $down = [];
+    $anyDown = false;
     foreach ($slaves as $slave) {
-        $down += $slave['up'] ? 0 : 1;
+        if ($slave['up']) {
+            continue;
+        }
+        $anyDown = true;
+        if ($slave['name'] !== '') {
+            $down[] = $slave['name'];
+        }
     }
 
-    return ['degraded' => $down > 0 || $slaves === [], 'slaves' => $slaves];
+    return ['degraded' => $anyDown || $slaves === [], 'down' => $down];
 }
 
 // RAID por software. degraded = disco faltando ([U_]) ou array inativo.
@@ -902,9 +917,6 @@ function hbNginxStatus()
 
     return [
         'active'   => (int) $a[1],
-        'reading'  => (int) $r[1],
-        'writing'  => (int) $r[2],
-        'waiting'  => (int) $r[3],
         'requests' => (int) $c[3],
     ];
 }
@@ -912,7 +924,7 @@ function hbNginxStatus()
 // Conta processos por nome lendo /proc/<pid>/comm (ffmpeg = streams/transcodes rodando agora).
 function hbProcCounts()
 {
-    $counts = ['total' => 0, 'ffmpeg' => 0, 'php_fpm' => 0, 'nginx' => 0];
+    $counts = ['ffmpeg' => 0, 'nginx' => 0];
     $dir = @opendir('/proc');
     if (!is_resource($dir)) {
         return null;
@@ -925,12 +937,9 @@ function hbProcCounts()
         if (!is_string($comm)) {
             continue;
         }
-        $counts['total']++;
         $comm = trim($comm);
         if ($comm === 'ffmpeg') {
             $counts['ffmpeg']++;
-        } elseif ($comm === 'php-fpm') {
-            $counts['php_fpm']++;
         } elseif ($comm === 'nginx') {
             $counts['nginx']++;
         }
@@ -986,11 +995,8 @@ function hbCollectSystem(array $prev, array &$next)
     };
 
     $sys = [
-        'time'        => time(),
         'php_version' => PHP_VERSION,
         'kernel'      => php_uname('r'),
-        // Janela das taxas abaixo (segundos desde a chamada anterior); null = taxas indisponíveis nesta resposta.
-        'sample_sec'  => $dt === null ? null : round($dt, 1),
     ];
     $osRelease = (string) @file_get_contents('/etc/os-release');
     if (preg_match('/^PRETTY_NAME="?([^"\n]+)"?/m', $osRelease, $m)) {
@@ -1041,7 +1047,6 @@ function hbCollectSystem(array $prev, array &$next)
     $mem = (string) @file_get_contents('/proc/meminfo');
     if (preg_match('/^MemTotal:\s+(\d+)/m', $mem, $t) && preg_match('/^MemAvailable:\s+(\d+)/m', $mem, $a)) {
         $sys['mem_total_mb'] = (int) round($t[1] / 1024);
-        $sys['mem_available_mb'] = (int) round($a[1] / 1024);
         $sys['mem_used_pct'] = $t[1] > 0 ? round(100 - $a[1] * 100 / $t[1], 1) : null;
     }
     if (preg_match('/^SwapTotal:\s+(\d+)/m', $mem, $st) && preg_match('/^SwapFree:\s+(\d+)/m', $mem, $sf) && (int) $st[1] > 0) {
@@ -1058,7 +1063,6 @@ function hbCollectSystem(array $prev, array &$next)
 
     $root = hbDiskUsage('/home/xui');
     if ($root !== null) {
-        $sys['disk_total_gb'] = $root['total_gb'];
         $sys['disk_free_gb']  = $root['free_gb'];
         $sys['disk_used_pct'] = $root['used_pct'];
     }
@@ -1067,13 +1071,18 @@ function hbCollectSystem(array $prev, array &$next)
     foreach (['streams' => '/home/xui/content/streams', 'tmp' => '/home/xui/tmp'] as $label => $path) {
         $usage = is_dir($path) ? hbDiskUsage($path) : null;
         if ($usage !== null) {
-            $storage[$label] = $usage;
+            $storage[$label] = ['used_pct' => $usage['used_pct']];
         }
     }
     if ($storage !== []) {
         $sys['storage'] = $storage;
     }
-    $raid = hbRaidInfo();
+    $raid = [];
+    foreach (hbRaidInfo() as $array) {
+        if (!empty($array['degraded']) && $array['name'] !== '') {
+            $raid[] = ['name' => $array['name'], 'degraded' => true];
+        }
+    }
     if ($raid !== []) {
         $sys['raid'] = $raid;
     }
@@ -1161,6 +1170,128 @@ function hbCollectSystem(array $prev, array &$next)
     return $sys;
 }
 
+function hbStableLoad()
+{
+    $raw  = @file_get_contents(HB_STABLE_FILE);
+    $data = is_string($raw) ? json_decode($raw, true) : null;
+
+    return is_array($data) ? $data : [];
+}
+
+function hbStableSave($stamp, array $facts)
+{
+    $tmp = HB_STABLE_FILE . '.' . getmypid();
+    $payload = json_encode(['t' => time(), 'stamp' => $stamp, 'facts' => $facts]);
+    if ($payload === false || @file_put_contents($tmp, $payload) === false) {
+        return;
+    }
+    if (!@rename($tmp, HB_STABLE_FILE)) {
+        @unlink($tmp);
+    }
+}
+
+function hbConfNewest()
+{
+    $max = 0;
+    foreach (array_merge(
+        (array) @glob(HB_NGINX_CONF_DIR . '/*.conf'),
+        (array) @glob(HB_NGINX_CONF_DIR . '/ports/*.conf')
+    ) as $file) {
+        $mt = @filemtime($file);
+        if (is_int($mt) && $mt > $max) {
+            $max = $mt;
+        }
+    }
+
+    return $max;
+}
+
+function hbStableStamp($certPath)
+{
+    $mt = @filemtime($certPath);
+    $sz = @filesize($certPath);
+
+    return hbConfNewest() . ':' . (is_int($mt) ? $mt : 0) . ':' . (is_int($sz) ? $sz : 0);
+}
+
+function hbStableFresh()
+{
+    $certPath  = hbSslCertPath();
+    $sslPorts  = hbScanListenPorts(true);
+    $quicPorts = hbScanQuicPorts();
+
+    return [
+        'cert_path'  => $certPath,
+        'ssl_ports'  => $sslPorts,
+        'http_ports' => hbScanListenPorts(false),
+        'cert'       => hbScanCertFile(),
+        'http2'      => hbScanNginxHttp2(),
+        'quic_ports' => $quicPorts,
+        'alt_svc'    => hbScanAltSvc(),
+        'nginx_ipv6' => hbScanNginxIpv6(),
+        'udp_ports'  => hbScanUdpBound(array_values(array_unique(array_merge($sslPorts, $quicPorts)))),
+    ];
+}
+
+function hbStableFacts()
+{
+    static $memo = null;
+    if ($memo !== null) {
+        return $memo;
+    }
+
+    $cached = hbStableLoad();
+    $facts  = (isset($cached['facts']) && is_array($cached['facts'])) ? $cached['facts'] : null;
+    $certPath = (is_array($facts) && isset($facts['cert_path']) && is_string($facts['cert_path']) && $facts['cert_path'] !== '')
+        ? $facts['cert_path']
+        : hbSslCertPath();
+    $stamp = hbStableStamp($certPath);
+    $age   = (isset($cached['t']) && is_numeric($cached['t'])) ? time() - (int) $cached['t'] : null;
+    $usable = is_array($facts)
+        && ($cached['stamp'] ?? '') === $stamp
+        && $age !== null && $age >= 0 && $age < HB_STABLE_SEC
+        && array_key_exists('cert', $facts)
+        && array_key_exists('http2', $facts)
+        && array_key_exists('alt_svc', $facts)
+        && array_key_exists('nginx_ipv6', $facts)
+        && isset($facts['ssl_ports'], $facts['http_ports'], $facts['quic_ports'], $facts['udp_ports'])
+        && is_array($facts['ssl_ports']) && is_array($facts['http_ports'])
+        && is_array($facts['quic_ports']) && is_array($facts['udp_ports']);
+    if ($usable) {
+        return $memo = $facts;
+    }
+
+    $fresh = hbStableFresh();
+    // Parse do certificado falhou com o arquivo no disco: não grava, senão fica uma hora sem SSL.
+    if (!($fresh['cert'] === null && is_file($fresh['cert_path']))) {
+        hbStableSave(hbStableStamp($fresh['cert_path']), $fresh);
+    }
+
+    return $memo = $fresh;
+}
+
+function hbListenPorts($wantSsl)
+{
+    $facts = hbStableFacts();
+
+    return $wantSsl ? $facts['ssl_ports'] : $facts['http_ports'];
+}
+
+function hbReadCertFile()
+{
+    return hbStableFacts()['cert'];
+}
+
+function hbNginxListensIpv6()
+{
+    return !empty(hbStableFacts()['nginx_ipv6']);
+}
+
+function hbNginxHttp2()
+{
+    return !empty(hbStableFacts()['http2']);
+}
+
 $startedAt = isset($_SERVER['REQUEST_TIME_FLOAT']) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : microtime(true);
 $hardStop  = $startedAt + HB_TOTAL_BUDGET_SEC;
 
@@ -1193,23 +1324,17 @@ if ($hbAge !== null && $hbAge >= 0 && $hbAge < HB_SYSTEM_MIN_INTERVAL_SEC && iss
     // Outro lote da mesma rodada: reaproveita a coleta, sem tocar em /proc nem regravar o estado.
     $sysInfo      = $hbPrev['system'];
     $nginxVersion = isset($hbPrev['nginx_ver']) && is_string($hbPrev['nginx_ver']) ? $hbPrev['nginx_ver'] : null;
-    $sampledAt    = (float) $hbPrev['t'];
     $nginxH3      = isset($hbPrev['nginx_h3']) ? (bool) $hbPrev['nginx_h3'] : null;
 } else {
     $hbNext       = ['t' => $hbNow];
     $sysInfo      = hbCollectSystem($hbPrev, $hbNext);
     $nginxVersion = hbNginxVersion($hbPrev, $hbNext);
-    $sampledAt    = $hbNow;
     $nginxH3      = isset($hbNext['nginx_h3']) ? (bool) $hbNext['nginx_h3'] : null;
     $hbNext['system'] = $sysInfo;
     hbStateSave($hbNext);
 }
-$quicInfo      = hbCollectQuic($nginxH3);
-$http2Info     = ['enabled' => hbNginxHttp2()];
-$kernelVersion = php_uname('r');
-// time = relógio desta resposta; sampled_at = quando as métricas foram de fato coletadas.
-$sysInfo['time']       = time();
-$sysInfo['sampled_at'] = (int) $sampledAt;
+$quicInfo  = hbCollectQuic($nginxH3);
+$http2Info = ['enabled' => hbNginxHttp2()];
 
 if ($byAddr === []) {
     echo json_encode([
@@ -1219,8 +1344,7 @@ if ($byAddr === []) {
         'ssl'               => $sslInfo['summary'],
         'ipv6'              => $ipv6Info,
         'http2'             => $http2Info,
-    'quic'              => $quicInfo,
-        'kernel_version'    => $kernelVersion,
+        'quic'              => $quicInfo,
         'system'            => $sysInfo,
         'elapsed_ms'        => (int) round((microtime(true) - $startedAt) * 1000),
     ], JSON_UNESCAPED_UNICODE);
@@ -1300,7 +1424,6 @@ $payload = [
     'ipv6'              => $ipv6Info,
     'http2'             => $http2Info,
     'quic'              => $quicInfo,
-    'kernel_version'    => $kernelVersion,
     'system'            => $sysInfo,
     'elapsed_ms'        => (int) round((microtime(true) - $startedAt) * 1000),
 ];
