@@ -21,7 +21,7 @@
 # entram nessa conta e o restante é IPv4; os outros IPv6 ficam sem SSL. A lista
 # de escolha só aparece se IPv4 + esses 3 IPv6 passarem de 25, e só dá para
 # marcar IPv4. No final, lista os IPv6 que ficaram com SSL.
-# enable_https=1 neste servidor só se o certificado terminar sem erro.
+# enable_https fica 0 neste servidor (HTTPS desativado no painel).
 # O nginx escuta em IPv6 por padrão (ports/ipv6.conf, listen [::]).
 #
 # Uso:  sudo ./xui-fix-libs.sh            (Enter vale y; no nginx com Lua, Enter vale n)
@@ -185,7 +185,8 @@ xui_wait() {
 }
 
 # die() sai na hora e pularia o restart do final. O trap aplica o que já mudou
-# (nginx, libs, service). Não liga enable_https: isso continua só no final, com SSL_OK.
+# (nginx, libs, service). Não mexe em enable_https: isso continua só no final,
+# e fica 0 (HTTPS desativado).
 restart_xui_pending() {
   [ "${_RESTART_DONE:-0}" = 1 ] && return 0
   [ "${MODE:-}" = install ] || return 0
@@ -1551,15 +1552,15 @@ ssl_install() {
     ssl_status
 }
 
-# Liga HTTPS no painel deste servidor. Só o chamador chama isso quando o
-# certificado terminou sem erro.
+# Deixa o HTTPS desligado no painel deste servidor (enable_https=0).
+# O certificado pode existir; o XUI não sobe com HTTPS ativo.
 # Vai pelo PHP do próprio XUI (www/init.php + XUI::$db), o mesmo caminho que o
 # crons/certbot.php usa para mandar o certificado ao painel. Em balanceador não
 # há cliente mysql e o config.ini fica com usuário/senha vazios (estão
 # criptografados em config/credentials), então ler o config.ini na mão não serve.
-enable_xui_https() {
+disable_xui_https() {
     local out res
-    [ -f "$XUI/www/init.php" ] || { warn "www/init.php ausente — enable_https não foi ligado."; return 0; }
+    [ -f "$XUI/www/init.php" ] || { warn "www/init.php ausente — enable_https não foi desligado."; return 0; }
     out=$(cd "$XUI" && timeout 60 runuser -u xui -- env XUI_HOME="$XUI" "$PHP_BIN" 2>/dev/null <<'EOF'
 <?php
 require getenv('XUI_HOME') . '/www/init.php';
@@ -1569,20 +1570,20 @@ $id = (int) SERVER_ID;
 $db->query("SELECT `enable_https` FROM `servers` WHERE `id` = ?;", $id);
 $row = $db->get_row();
 if (!is_array($row) || !array_key_exists('enable_https', $row)) { echo "XUIFIX:NOROW:$id\n"; exit; }
-if ((int) $row['enable_https'] === 1) { echo "XUIFIX:ALREADY:$id\n"; exit; }
-$db->query("UPDATE `servers` SET `enable_https` = 1 WHERE `id` = ?;", $id);
+if ((int) $row['enable_https'] === 0) { echo "XUIFIX:ALREADY:$id\n"; exit; }
+$db->query("UPDATE `servers` SET `enable_https` = 0 WHERE `id` = ?;", $id);
 $db->query("SELECT `enable_https` FROM `servers` WHERE `id` = ?;", $id);
 $row = $db->get_row();
-echo (is_array($row) && (int) $row['enable_https'] === 1) ? "XUIFIX:ON:$id\n" : "XUIFIX:FAIL:$id\n";
+echo (is_array($row) && (int) $row['enable_https'] === 0) ? "XUIFIX:OFF:$id\n" : "XUIFIX:FAIL:$id\n";
 EOF
     ) || true
     res=$(printf '%s\n' "$out" | grep -o 'XUIFIX:[A-Z]*:\?[0-9]*' | tail -n 1 || true)
     case "$res" in
-        XUIFIX:ON:*)      log "enable_https=1 no servidor ${res##*:} (HTTPS ativo no XUI)."; NEED_RESTART=1 ;;
-        XUIFIX:ALREADY:*) log "enable_https já é 1 no servidor ${res##*:}." ;;
-        XUIFIX:NOROW:*)   warn "servidor ${res##*:} não está na tabela servers — enable_https não foi ligado." ;;
-        XUIFIX:FAIL:*)    warn "não consegui gravar enable_https=1 no servidor ${res##*:}." ;;
-        *)                warn "o PHP do XUI não conectou no banco — enable_https não foi ligado. Ative o HTTPS do servidor no painel." ;;
+        XUIFIX:OFF:*)     log "enable_https=0 no servidor ${res##*:} (HTTPS desativado no XUI)."; NEED_RESTART=1 ;;
+        XUIFIX:ALREADY:*) log "enable_https já é 0 no servidor ${res##*:} (HTTPS desativado)." ;;
+        XUIFIX:NOROW:*)   warn "servidor ${res##*:} não está na tabela servers — enable_https não foi desligado." ;;
+        XUIFIX:FAIL:*)    warn "não consegui gravar enable_https=0 no servidor ${res##*:}." ;;
+        *)                warn "o PHP do XUI não conectou no banco — enable_https não foi desligado." ;;
     esac
     return 0
 }
@@ -1621,10 +1622,9 @@ fi
 
 # Restart único, depois de libs, nginx, IPv6 e certificado. Antes disso o SSL
 # era gravado com o xuione já reiniciado e não ficava ativo.
-# enable_https só entra se o certificado terminou sem erro, e antes do restart
-# para o XUI subir já com HTTPS ligado.
-if [ "$SSL_OK" = 1 ]; then
-  enable_xui_https
+# enable_https fica 0 antes do restart, para o XUI subir com HTTPS desativado.
+if [ "$MODE" = install ]; then
+  disable_xui_https
 fi
 if [ "$MODE" = install ] && [ "$RESTART" = 1 ] && systemctl list-unit-files xuione.service >/dev/null 2>&1; then
   if [ "$NEED_RESTART" = 1 ]; then
