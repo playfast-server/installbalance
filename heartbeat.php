@@ -3,7 +3,7 @@
 // > /home/xui/www/heartbeat.php; nano /home/xui/www/heartbeat.php
 // Requer PHP 7.4+ (proc_open com array) e iputils-ping. Sem shell: cada ping é filho direto do PHP,
 // com PID real, saída descartada e kill garantido — nada fica rodando depois da resposta.
-const HEARTBEAT_PROTOCOL_VERSION = '4.0';
+const HEARTBEAT_PROTOCOL_VERSION = '4.1';
 
 // Tetos de proteção: sem eles, um pedido com o segredo vira fork bomb e usa o servidor como refletor de ICMP.
 const HB_MAX_BODY_BYTES = 65536;
@@ -656,6 +656,98 @@ function hbCollectIpv6(array $addrs, array $sslPerIp)
     ];
 }
 
+// ---------- QUIC / HTTP/3 ----------
+// Portas com "listen ... quic" na configuração ativa do nginx. O listen de QUIC fica em custom.conf
+// (o XUI regenera ports/*.conf), então olha os .conf da raiz e de ports/; linha comentada não conta.
+function hbQuicPorts()
+{
+    $ports = [];
+    $files = array_merge((array) @glob(HB_NGINX_CONF_DIR . '/*.conf'), (array) @glob(HB_NGINX_CONF_DIR . '/ports/*.conf'));
+    foreach ($files as $file) {
+        $raw = (string) @file_get_contents($file);
+        if (!preg_match_all('/^\s*listen\s+([^;#]+);/mi', $raw, $m)) {
+            continue;
+        }
+        foreach ($m[1] as $args) {
+            if (!preg_match('/\bquic\b/i', $args)) {
+                continue;
+            }
+            $addr = preg_split('/\s+/', trim($args))[0];
+            if (preg_match('/(?:^|:)(\d{1,5})$/', $addr, $pm)) {
+                $ports[(int) $pm[1]] = true;
+            }
+        }
+    }
+    $ports = array_keys($ports);
+    sort($ports);
+
+    return $ports;
+}
+
+// Tem socket UDP aberto nesta porta (IPv4 ou IPv6)? Só leitura de /proc/net/udp*.
+function hbUdpPortBound($port)
+{
+    foreach (['/proc/net/udp', '/proc/net/udp6'] as $file) {
+        foreach ((array) @file($file, FILE_IGNORE_NEW_LINES) as $line) {
+            // "  sl  local_address rem_address ..." — local_address = IPHEX:PORTAHEX
+            if (preg_match('/^\s*\d+:\s+[0-9A-F]+:([0-9A-F]{4})\s/i', (string) $line, $m) && hexdec($m[1]) === (int) $port) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+// O padrão do servidor é HTTP/2 no SSL: "http2 on;" ou o parâmetro antigo "listen ... http2".
+function hbNginxHttp2()
+{
+    $files = array_merge((array) @glob(HB_NGINX_CONF_DIR . '/*.conf'), (array) @glob(HB_NGINX_CONF_DIR . '/ports/*.conf'));
+    foreach ($files as $file) {
+        $raw = (string) @file_get_contents($file);
+        if (preg_match('/^\s*http2\s+on\s*;/mi', $raw) || preg_match('/^\s*listen\s+[^;#]*\bhttp2\b[^;#]*;/mi', $raw)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// QUIC NÃO deve ficar ligado (o padrão é HTTP/2 no SSL): este bloco existe para o painel avisar e alguém desativar.
+// enabled = o nginx está de fato escutando em UDP: nas portas com "listen ... quic" ou nas portas SSL
+//           (pega também o QUIC que saiu da configuração mas continua no ar por falta de reload).
+// configured = ainda há "listen ... quic" na configuração. alert = qualquer um dos dois: tem o que desativar.
+// $supported = binário compilado com HTTP/3 (null se desconhecido).
+function hbCollectQuic($supported)
+{
+    $ports     = hbQuicPorts();
+    $listening = [];
+    foreach (array_unique(array_merge($ports, hbListenPorts(true))) as $port) {
+        if (hbUdpPortBound($port)) {
+            $listening[] = $port;
+        }
+    }
+    sort($listening);
+    // Sem Alt-Svc o cliente nunca descobre o HTTP/3 e continua em TCP.
+    $altSvc = false;
+    foreach ((array) @glob(HB_NGINX_CONF_DIR . '/*.conf') as $file) {
+        if (preg_match('/^\s*add_header\s+Alt-Svc\s+[^;]*\bh3\b/mi', (string) @file_get_contents($file))) {
+            $altSvc = true;
+            break;
+        }
+    }
+
+    return [
+        'enabled'         => $listening !== [],
+        'configured'      => $ports !== [],
+        'alert'           => $listening !== [] || $ports !== [] || $altSvc,
+        'supported'       => $supported,
+        'ports'           => $ports,
+        'listening_ports' => $listening,
+        'alt_svc'         => $altSvc,
+    ];
+}
+
 // ---------- Saúde do servidor ----------
 // Roda várias vezes por minuto, então nada aqui abre processo: só leitura de /proc e /sys, um statfs por disco
 // e um GET local no stub_status. Taxas (CPU, banda, retransmissão, req/s) saem da diferença entre os
@@ -856,16 +948,19 @@ function hbNginxVersion(array $prev, array &$next)
         return null;
     }
     $sig = @filemtime($bin) . ':' . @filesize($bin);
-    if (isset($prev['nginx_sig'], $prev['nginx_ver']) && $prev['nginx_sig'] === $sig && is_string($prev['nginx_ver'])) {
+    if (isset($prev['nginx_sig'], $prev['nginx_ver'], $prev['nginx_h3']) && $prev['nginx_sig'] === $sig && is_string($prev['nginx_ver'])) {
         $next['nginx_sig'] = $sig;
         $next['nginx_ver'] = $prev['nginx_ver'];
+        $next['nginx_h3']  = (bool) $prev['nginx_h3'];
 
         return $prev['nginx_ver'];
     }
-    $raw = trim((string) @shell_exec($bin . ' -v 2>&1'));
+    // -V traz a versão e os módulos compilados: nginx_h3 = binário tem --with-http_v3_module.
+    $raw = trim((string) @shell_exec($bin . ' -V 2>&1'));
     if ($raw !== '' && preg_match('/nginx\/([\d.]+)/', $raw, $m)) {
         $next['nginx_sig'] = $sig;
         $next['nginx_ver'] = $m[1];
+        $next['nginx_h3']  = strpos($raw, '--with-http_v3_module') !== false;
 
         return $m[1];
     }
@@ -1099,14 +1194,19 @@ if ($hbAge !== null && $hbAge >= 0 && $hbAge < HB_SYSTEM_MIN_INTERVAL_SEC && iss
     $sysInfo      = $hbPrev['system'];
     $nginxVersion = isset($hbPrev['nginx_ver']) && is_string($hbPrev['nginx_ver']) ? $hbPrev['nginx_ver'] : null;
     $sampledAt    = (float) $hbPrev['t'];
+    $nginxH3      = isset($hbPrev['nginx_h3']) ? (bool) $hbPrev['nginx_h3'] : null;
 } else {
     $hbNext       = ['t' => $hbNow];
     $sysInfo      = hbCollectSystem($hbPrev, $hbNext);
     $nginxVersion = hbNginxVersion($hbPrev, $hbNext);
     $sampledAt    = $hbNow;
+    $nginxH3      = isset($hbNext['nginx_h3']) ? (bool) $hbNext['nginx_h3'] : null;
     $hbNext['system'] = $sysInfo;
     hbStateSave($hbNext);
 }
+$quicInfo      = hbCollectQuic($nginxH3);
+$http2Info     = ['enabled' => hbNginxHttp2()];
+$kernelVersion = php_uname('r');
 // time = relógio desta resposta; sampled_at = quando as métricas foram de fato coletadas.
 $sysInfo['time']       = time();
 $sysInfo['sampled_at'] = (int) $sampledAt;
@@ -1118,6 +1218,9 @@ if ($byAddr === []) {
         'partial'           => false,
         'ssl'               => $sslInfo['summary'],
         'ipv6'              => $ipv6Info,
+        'http2'             => $http2Info,
+    'quic'              => $quicInfo,
+        'kernel_version'    => $kernelVersion,
         'system'            => $sysInfo,
         'elapsed_ms'        => (int) round((microtime(true) - $startedAt) * 1000),
     ], JSON_UNESCAPED_UNICODE);
@@ -1195,6 +1298,9 @@ $payload = [
     'partial'           => $skipped > 0,
     'ssl'               => $sslInfo['summary'],
     'ipv6'              => $ipv6Info,
+    'http2'             => $http2Info,
+    'quic'              => $quicInfo,
+    'kernel_version'    => $kernelVersion,
     'system'            => $sysInfo,
     'elapsed_ms'        => (int) round((microtime(true) - $startedAt) * 1000),
 ];
