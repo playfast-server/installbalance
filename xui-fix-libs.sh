@@ -62,7 +62,8 @@
 #
 # O certificado exige porta 80 aberta em cada IP, nginx do XUI no ar e Python 3.10+
 # (venv em /opt/certbot-ip) ou, em Ubuntu mais antigo, certbot via snap. Também liga
-# "http2 on;" no custom.conf se o binário for 1.25.1+ com http_v2. Não troca o nginx
+# "http2 on;" no custom.conf se houver "listen ... ssl" e o binário for 1.25.1+ com
+# http_v2, e remove QUIC/HTTP/3 (listen ... quic, Alt-Svc) dos .conf do nginx. Não troca o nginx
 # por conta do SSL — a troca pelo 1.30.8 continua sendo o passo do --no-nginx.
 # LE_EMAIL, se estiver no ambiente, é o e-mail da conta Let's Encrypt.
 #
@@ -288,12 +289,55 @@ select_cert_ips() {
     fi
 }
 
+# "listen [::]:porta" escrito à mão no server principal do nginx.conf colide com o
+# ports/ipv6.conf ([emerg] a duplicate listen [::]:80): o nginx -t falha, o ipv6.conf
+# é removido e isso se repete a cada renovação (timer de 6 h). Aqui:
+#   - sai do server principal (o que tem "include ports/*.conf") todo listen [::] das
+#     portas que o ipv6.conf vai declarar;
+#   - nos outros server com "listen PORTA ... backlog=N" (o backlog-holder do IPv4),
+#     entra o "listen [::]:PORTA" com as mesmas opções, se ainda não existir.
+# Imprime o nginx.conf corrigido; quem chama compara, grava e valida com nginx -t.
+dedupe_handwritten_ipv6() {
+    awk -v ports=" $* " '
+    function count(s, ch,   n, i) { n = 0; for (i = 1; i <= length(s); i++) if (substr(s, i, 1) == ch) n++; return n }
+    function v4port(s,   t) {
+        if (s !~ /^[ \t]*listen[ \t]+[0-9]+[ \t;]/) return ""
+        t = s; sub(/^[ \t]*listen[ \t]+/, "", t); sub(/[ \t;].*/, "", t); return t }
+    function v6port(s,   t) {
+        if (s !~ /^[ \t]*listen[ \t]+\[::\]:[0-9]+[ \t;]/) return ""
+        t = s; sub(/^[ \t]*listen[ \t]+\[::\]:/, "", t); sub(/[ \t;].*/, "", t); return t }
+    function wanted(p) { return p != "" && index(ports, " " p " ") > 0 }
+    # Define insrv = número do bloco server{} a que a linha pertence (0 = nenhum).
+    function track(s) {
+        if (cur == 0 && s ~ /^[ \t]*server[ \t]*(\{|$)/) { nsrv++; cur = nsrv; sdepth = depth; opened = 0 }
+        depth += count(s, "{") - count(s, "}")
+        insrv = cur
+        if (cur) { if (depth > sdepth) opened = 1; if (opened && depth <= sdepth) cur = 0 }
+    }
+    FNR == 1 { depth = 0; cur = 0; nsrv = 0; pass++ }
+    {
+        s = $0; sub(/#.*/, "", s); track(s)
+        p4 = v4port(s); p6 = v6port(s)
+        if (pass == 1) {
+            if (insrv && s ~ /include[ \t]+ports\/\*\.conf/) main = insrv
+            if (insrv && p6 != "") has6[insrv, p6] = 1
+            next
+        }
+        if (!main) { print; next }
+        if (insrv == main && wanted(p6)) next
+        print
+        if (insrv && insrv != main && wanted(p4) && s ~ /backlog=/ && !((insrv, p4) in has6)) {
+            l = $0; sub(/listen[ \t]+[0-9]+/, "listen [::]:" p4, l); print l
+        }
+    }' "$CONF/nginx.conf" "$CONF/nginx.conf"
+}
+
 # ports/ipv6.conf: o root_signals do XUI só reescreve http.conf/https.conf;
 # este arquivo entra no include ports/*.conf e sobrevive.
 # Padrão: listen [::] nas mesmas portas do IPv4. Sem pergunta. Se o nginx
 # recusar (IPv6 desligado no sistema), o arquivo é removido.
 enable_nginx_ipv6() {
-    local f=$CONF/ports/ipv6.conf body="" p n http_ports=() https_ports=()
+    local f=$CONF/ports/ipv6.conf body="" p n http_ports=() https_ports=() main=$CONF/nginx.conf fixed="" undo=""
     [ -d "$CONF/ports" ] || return 1
     while read -r p; do [ -n "$p" ] && http_ports+=("$p"); done < <(
         grep -E '^[[:space:]]*listen[[:space:]]+[0-9]+' "$CONF/ports/http.conf" 2>/dev/null |
@@ -309,7 +353,17 @@ enable_nginx_ipv6() {
     fi
     for p in "${http_ports[@]}"; do body+="listen [::]:$p;"$'\n'; done
     for p in "${https_ports[@]}"; do body+="listen [::]:$p ssl;"$'\n'; done
-    if [ -f "$f" ] && [ "$(cat "$f")" = "$body" ]; then
+    # listen [::] escrito à mão no nginx.conf: sai do server principal antes do nginx -t.
+    if [ -f "$main" ]; then
+        fixed=$(dedupe_handwritten_ipv6 "${http_ports[@]}" "${https_ports[@]}" 2>/dev/null || true)
+        if [ -n "$fixed" ] && [ "$fixed" != "$(cat "$main")" ]; then
+            undo=$main.bak.$(date +%s)
+            cp -a "$main" "$undo"
+            printf '%s\n' "$fixed" > "$main"
+            log "nginx.conf: listen [::] escrito à mão saiu do server principal (fica no ports/ipv6.conf e, com backlog, no server do backlog); backup em ${undo##*/}."
+        fi
+    fi
+    if [ -z "$undo" ] && [ -f "$f" ] && [ "$(cat "$f")" = "${body%$'\n'}" ]; then
         log "nginx IPv6 já é o padrão em $f."
         return 0
     fi
@@ -318,7 +372,12 @@ enable_nginx_ipv6() {
     chown xui:xui "$f"; chmod 550 "$f"
     if [ -x "$NGX_DIR/sbin/nginx" ] && ! runuser -u xui -- "$NGX_DIR/sbin/nginx" -t -q >/dev/null 2>&1; then
         rm -f "$f"
-        warn "nginx -t falhou com listen [::] — $f removido."
+        if [ -n "$undo" ]; then
+            cat "$undo" > "$main"; rm -f "$undo"
+            warn "nginx -t falhou com listen [::] — $f removido e nginx.conf restaurado."
+        else
+            warn "nginx -t falhou com listen [::] — $f removido."
+        fi
         return 1
     fi
     n=$(server_ips6 | wc -l)
@@ -335,6 +394,61 @@ if [ "$MODE" = install ]; then
 
 # Perguntas no começo. y/Y sim, n/N não. Enter usa o padrão: y, menos o Lua (n).
 # renew/status/timer não passam por aqui.
+# QUIC/HTTP/3 não é usado. O custom.conf chega pronto do servidor principal (junto com
+# realip_*.conf e limit*.conf, na instalação do balanceador) e pode trazer
+# "listen 443 quic" + Alt-Svc. Com o ssl.conf do XUI (sem TLSv1.3) o nginx 1.30.8
+# recusa a configuração inteira:
+#   [emerg] "ssl_protocols" must enable TLSv1.3 for the "listen ... quic" directive
+# e aí todo "nginx -t" do script falha (cpu_affinity, IPv6, http2) e o nginx não sobe.
+# Remove as linhas de QUIC/HTTP/3. Retorna 0 só quando alterou algum arquivo.
+QUIC_RE='^[[:space:]]*(listen[[:space:]][^;#]*[[:space:]]quic[[:space:];]|add_header[[:space:]]+Alt-Svc[[:space:]]|http3(_[a-z_]+)?[[:space:]]|quic_[a-z_]+[[:space:]]|#.*(QUIC|HTTP/3)|# Fica aqui e nao em ports/https\.conf)'
+remove_quic() {
+    local f new changed=0
+    for f in "$CONF"/*.conf "$CONF"/ports/*.conf; do
+        [ -f "$f" ] || continue
+        grep -E "$QUIC_RE" "$f" >/dev/null 2>&1 || continue
+        [ -f "$f.bak.pre-quic" ] || cp -a "$f" "$f.bak.pre-quic"
+        new=$(grep -vE "$QUIC_RE" "$f" || true)
+        printf '%s\n' "$new" > "$f"
+        log "QUIC/HTTP/3 removido de $f (backup em ${f##*/}.bak.pre-quic)."
+        changed=1
+    done
+    [ "$changed" = 1 ] || return 1
+    NEED_RESTART=1
+    if pgrep -u xui -f 'nginx: master' >/dev/null 2>&1 &&
+       runuser -u xui -- "$NGX_DIR/sbin/nginx" -t -q >/dev/null 2>&1; then
+        runuser -u xui -- "$NGX_DIR/sbin/nginx" -s reload >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
+ngx_xui() { runuser -u xui -- "$NGX_DIR/sbin/nginx" "$@" 2> >(grep -v '"user" directive' >&2); }
+
+# Liga "http2 on;" no custom.conf. Retorna 0 só quando alterou o arquivo.
+enable_http2() {
+    local f=$CONF/custom.conf v ver
+    [ -f "$f" ] || { warn "custom.conf não encontrado — HTTP/2 não foi ligado."; return 1; }
+    grep -qE '^[[:space:]]*http2[[:space:]]+on;' "$f" 2>/dev/null && return 1
+    # Só com SSL: precisa de um "listen ... ssl" (ports/https.conf do XUI).
+    grep -qsE '^[[:space:]]*listen[[:space:]][^;#]*[[:space:]]ssl[[:space:];]' "$CONF"/ports/*.conf "$CONF"/*.conf || return 1
+    v=$(runuser -u xui -- "$NGX_DIR/sbin/nginx" -V 2>&1 || true)
+    ver=$(echo "$v" | grep -oE 'nginx/[0-9.]+' | head -1 | cut -d/ -f2)
+    if ! echo "$v" | grep -q -- '--with-http_v2_module' ||
+       [ "$(printf '%s\n' 1.25.1 "$ver" | sort -V | head -1)" != 1.25.1 ]; then
+        warn "o nginx deste servidor (versão ${ver:-desconhecida}) não suporta 'http2 on'; HTTP/2 não foi ligado. Troque o binário e rode de novo."
+        return 1
+    fi
+    [ -f "$f.bak.pre-http2" ] || cp -a "$f" "$f.bak.pre-http2" 2>/dev/null || true
+    printf '\n# HTTP/2 (adicionado por xui-fix-libs)\nhttp2 on;\n' >> "$f"
+    if ! ngx_xui -t -q >/dev/null 2>&1; then
+        cat "$f.bak.pre-http2" > "$f"
+        warn "o nginx recusou a configuração com 'http2 on'; alteração desfeita, HTTP/2 não foi ligado."
+        return 1
+    fi
+    log "HTTP/2 ligado em custom.conf (backup em custom.conf.bak.pre-http2)."
+    return 0
+}
+
 said_yes() { [ "${1:-}" = "y" ] || [ "${1:-}" = "Y" ]; }
 said_no()  { [ "${1:-}" = "n" ] || [ "${1:-}" = "N" ]; }
 [ -r /dev/tty ] || die "Instalação precisa de terminal (perguntas y/n). Use: $0 renew|status"
@@ -682,6 +796,11 @@ if [ $NGINX_UPGRADE = 1 ] && [ -e "$NGX" ]; then
   fi
   unset _same
 fi
+
+# 7b2) Tira o QUIC/HTTP/3 antes de qualquer "nginx -t" abaixo e, havendo SSL
+#      (listen ... ssl), liga o HTTP/2 se ainda não estiver ligado.
+remove_quic || true
+if [ $SSL = 1 ] && enable_http2; then NEED_RESTART=1; fi
 
 # 7c) nginx: worker_cpu_affinity auto (fixa cada worker num núcleo da CPU)
 if [ $CPU_AFFINITY = 1 ] && [ -f "$NGX_CONF" ]; then
@@ -1238,31 +1357,6 @@ fix_ssl_conf() {
     log "ssl.conf reescrito no formato do XUI (backup em ssl.conf.bak.orig)."
 }
 
-ngx_xui() { runuser -u xui -- "$NGX_DIR/sbin/nginx" "$@" 2> >(grep -v '"user" directive' >&2); }
-
-# Liga "http2 on;" no custom.conf. Retorna 0 só quando alterou o arquivo.
-enable_http2() {
-    local f=$CONF/custom.conf v ver
-    [ -f "$f" ] || { warn "custom.conf não encontrado — HTTP/2 não foi ligado."; return 1; }
-    grep -qE '^[[:space:]]*http2[[:space:]]+on;' "$f" 2>/dev/null && return 1
-    v=$(runuser -u xui -- "$NGX_DIR/sbin/nginx" -V 2>&1 || true)
-    ver=$(echo "$v" | grep -oE 'nginx/[0-9.]+' | head -1 | cut -d/ -f2)
-    if ! echo "$v" | grep -q -- '--with-http_v2_module' ||
-       [ "$(printf '%s\n' 1.25.1 "$ver" | sort -V | head -1)" != 1.25.1 ]; then
-        warn "o nginx deste servidor (versão ${ver:-desconhecida}) não suporta 'http2 on'; HTTP/2 não foi ligado. Troque o binário e rode de novo."
-        return 1
-    fi
-    [ -f "$f.bak.pre-http2" ] || cp -a "$f" "$f.bak.pre-http2" 2>/dev/null || true
-    printf '\n# HTTP/2 (adicionado por xui-fix-libs)\nhttp2 on;\n' >> "$f"
-    if ! ngx_xui -t -q >/dev/null 2>&1; then
-        cat "$f.bak.pre-http2" > "$f"
-        warn "o nginx recusou a configuração com 'http2 on'; alteração desfeita, HTTP/2 não foi ligado."
-        return 1
-    fi
-    log "HTTP/2 ligado em custom.conf (backup em custom.conf.bak.pre-http2)."
-    return 0
-}
-
 backup_selfsigned() {
     local f
     for f in server.crt server.key; do
@@ -1369,6 +1463,7 @@ ssl_renew() {
     local want have ok_text
     local -a ok
     find_certbot || die "rode a instalação primeiro."
+    remove_quic || true
     enable_nginx_ipv6 || true
     # set -e não vale aqui: o chamador é "ssl_renew || SSL_FAILED=1".
     if ! collect_ssl_ips; then
