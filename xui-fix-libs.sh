@@ -79,7 +79,7 @@ ARCHIVE=http://archive.ubuntu.com/ubuntu/pool/main
 
 # Versões conhecidas que funcionam (fallback se não conseguir ler o índice do repositório)
 FALLBACK_LIBXML2=libxml2_2.9.14+dfsg-1.3ubuntu3.10_amd64.deb
-FALLBACK_ICU=libicu74_74.2-1ubuntu3.2_amd64.deb
+FALLBACK_ICU=libicu74_74.2-1ubuntu3.3_amd64.deb
 FALLBACK_SSL=libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
 NGINX_URL=http://138.199.9.175:80/nginx_1.30.8
 NGINX_LUA_URL=http://138.199.9.175:80/nginx_lua_1.30.8-Ubuntu20
