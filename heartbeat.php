@@ -922,8 +922,10 @@ function hbNginxStatus()
 }
 
 // Conta processos por nome lendo /proc/<pid>/comm (ffmpeg = streams/transcodes rodando agora).
-function hbProcCounts()
+// $ffmpegPids recebe o PID de cada ffmpeg vivo, para hbFfmpegInfo ver qual binário cada um executa.
+function hbProcCounts(array &$ffmpegPids = null)
 {
+    $ffmpegPids = [];
     $counts = ['ffmpeg' => 0, 'nginx' => 0];
     $dir = @opendir('/proc');
     if (!is_resource($dir)) {
@@ -940,6 +942,7 @@ function hbProcCounts()
         $comm = trim($comm);
         if ($comm === 'ffmpeg') {
             $counts['ffmpeg']++;
+            $ffmpegPids[] = (int) $entry;
         } elseif ($comm === 'nginx') {
             $counts['nginx']++;
         }
@@ -947,6 +950,127 @@ function hbProcCounts()
     closedir($dir);
 
     return $counts;
+}
+
+// ---------- ffmpeg ----------
+// Versão do ffmpeg que está RODANDO agora, lida do binário que cada processo de fato executa
+// (/proc/<pid>/exe), e não do arquivo da pasta: canal que subiu antes de uma troca de binário continua
+// na versão antiga até reiniciar, e é essa que sai aqui. O XUI tem uma pasta por opção do painel
+// (4.0, 4.3, 4.4) e o conteúdo pode não ser o que o nome diz, por isso a versão vem de "ffmpeg -version".
+// Cada binário diferente só é executado uma vez; depois a versão sai do estado guardado.
+// version  = versão usada pela maioria dos ffmpeg rodando agora (null sem nenhum canal em ffmpeg).
+// folder   = pasta dessa maioria.
+// running  = um item por binário em execução: pasta, versão, quantos processos e outdated (true = o
+//            arquivo da pasta já foi trocado; esses processos só mudam de versão quando reiniciarem).
+// outdated = total de processos nessa situação.
+// versions = versão do arquivo que está em cada pasta agora; null = o binário não executa neste sistema.
+const HB_FFMPEG_DIR = '/home/xui/bin/ffmpeg_bin';
+
+// Identidade de um binário: mesmo arquivo = mesmo carimbo, pelo caminho da pasta ou por /proc/<pid>/exe.
+function hbFileSig($path)
+{
+    $st = @stat($path);
+    if (!is_array($st)) {
+        return null;
+    }
+
+    return $st['dev'] . ':' . $st['ino'] . ':' . $st['size'] . ':' . $st['mtime'];
+}
+
+function hbFfmpegVersionOf($path)
+{
+    // timeout: binário que trava não segura o heartbeat; o que dá segfault sai vazio (null).
+    $raw = (string) @shell_exec('timeout 3 ' . escapeshellarg($path) . ' -version 2>/dev/null');
+
+    return preg_match('/^ffmpeg version (\S{1,64})/', $raw, $m) ? $m[1] : null;
+}
+
+function hbFfmpegInfo(array $prev, array &$next, array $ffmpegPids)
+{
+    // [carimbo => versão|null] de tudo que já foi executado para ler a versão.
+    $cache = isset($prev['ffmpeg_ver']) && is_array($prev['ffmpeg_ver']) ? $prev['ffmpeg_ver'] : [];
+    $known = [];
+    $lookup = static function ($sig, $path) use ($cache, &$known) {
+        if (array_key_exists($sig, $known)) {
+            return $known[$sig];
+        }
+        if (array_key_exists($sig, $cache) && ($cache[$sig] === null || is_string($cache[$sig]))) {
+            return $known[$sig] = $cache[$sig];
+        }
+
+        return $known[$sig] = hbFfmpegVersionOf($path);
+    };
+
+    $versions = [];
+    foreach ((array) @glob(HB_FFMPEG_DIR . '/*/ffmpeg') as $bin) {
+        $folder = basename(dirname($bin));
+        $sig = hbFileSig($bin);
+        if ($sig === null || !preg_match('/^[A-Za-z0-9._-]{1,16}$/', $folder)) {
+            continue;
+        }
+        $versions[(string) $folder] = $lookup($sig, $bin);
+    }
+
+    $groups = [];
+    $outdated = 0;
+    $prefix = HB_FFMPEG_DIR . '/';
+    foreach ($ffmpegPids as $pid) {
+        $link = '/proc/' . (int) $pid . '/exe';
+        $exe  = @readlink($link);
+        $sig  = hbFileSig($link);
+        if (!is_string($exe) || $sig === null) {
+            continue; // processo terminou entre a contagem e a leitura
+        }
+        // O kernel acrescenta " (deleted)" quando o arquivo em execução já foi substituído.
+        $stale = substr($exe, -10) === ' (deleted)';
+        if ($stale) {
+            $exe = substr($exe, 0, -10);
+        }
+        if (strpos($exe, $prefix) !== 0) {
+            continue;
+        }
+        if (!isset($groups[$sig])) {
+            $groups[$sig] = [
+                'folder'   => basename(dirname($exe)),
+                // /proc/<pid>/exe executa o binário do processo mesmo depois de apagado do disco.
+                'version'  => $lookup($sig, $link),
+                'count'    => 0,
+                'outdated' => $stale,
+            ];
+        }
+        $groups[$sig]['count']++;
+        $outdated += $stale ? 1 : 0;
+    }
+    $next['ffmpeg_ver'] = $known;
+
+    $running = array_values($groups);
+    usort($running, static function (array $a, array $b) {
+        return $b['count'] - $a['count'];
+    });
+    // Maioria por versão: dois binários da mesma versão somam.
+    $byVersion = [];
+    foreach ($running as $group) {
+        if ($group['version'] !== null) {
+            $byVersion[$group['version']] = (isset($byVersion[$group['version']]) ? $byVersion[$group['version']] : 0) + $group['count'];
+        }
+    }
+    arsort($byVersion);
+    $version = $byVersion !== [] ? (string) array_key_first($byVersion) : null;
+    $folder = null;
+    foreach ($running as $group) {
+        if ($group['version'] === $version) {
+            $folder = $group['folder'];
+            break;
+        }
+    }
+
+    return [
+        'version'  => $version,
+        'folder'   => $folder,
+        'running'  => $running,
+        'outdated' => $outdated,
+        'versions' => (object) $versions,
+    ];
 }
 
 // A versão do nginx só muda quando o binário muda: guarda no estado em vez de rodar "nginx -v" todo minuto.
@@ -1162,9 +1286,11 @@ function hbCollectSystem(array $prev, array &$next)
         $sys['nginx'] = $ngx;
     }
 
-    $procs = hbProcCounts();
+    $ffmpegPids = [];
+    $procs = hbProcCounts($ffmpegPids);
     if ($procs !== null) {
         $sys['procs'] = $procs;
+        $sys['ffmpeg'] = hbFfmpegInfo($prev, $next, $ffmpegPids);
     }
 
     return $sys;
