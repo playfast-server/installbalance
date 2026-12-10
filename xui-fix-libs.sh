@@ -12,7 +12,8 @@
 # includes/streaming.php (pipeline + multi), instala o llod.php corrigido
 # (mata LLOD órfãos), pergunta se o nginx novo é o 1.30.8 com Lua ou o
 # 1.30.8 normal (um ou o outro) e só troca se o binário executar neste
-# sistema, instala o ffmpeg/ffprobe 4.4.9 só com glibc ≥ 2.43 (Ubuntu 26.04),
+# sistema, confere o ffmpeg 4.0 com a cópia de referência e, no glibc ≥ 2.43
+# (Ubuntu 26.04), troca as pastas 4.3 e 4.4 pelo ffmpeg/ffprobe 4.4.9,
 # baixa heartbeat.php para www/, configura o
 # logrotate do php-fpm.log (copytruncate, sem reiniciar o PHP), ativa o fail2ban no
 # SSH sem banir o IP do MySQL, corrige o service, reinicia o XUI e emite o
@@ -23,6 +24,11 @@
 # marcar IPv4. No final, lista os IPv6 que ficaram com SSL.
 # enable_https fica 0 neste servidor (HTTPS desativado no painel).
 # O nginx escuta em IPv6 por padrão (ports/ipv6.conf, listen [::]).
+# Se houver IPv6 (no ar ou escrito no netplan/interfaces), saem as travas que
+# o deixam mudo: disable_ipv6=1 (all, default e cada interface — 1 desliga),
+# ipv6.disable=1 no GRUB e o blacklist do módulo. Fica 0 em
+# /etc/sysctl.d/zzz-xui-enable-ipv6.conf e, se a trava estava ativa, o
+# netplan apply sobe os endereços. Sem IPv6 configurado, nada disso muda.
 #
 # Uso:  sudo ./xui-fix-libs.sh            (Enter vale y; no nginx com Lua, Enter vale n)
 #       sudo ./xui-fix-libs.sh 1.2.3.4    (certificado só para os IPs informados)
@@ -41,7 +47,7 @@
 #   --no-cpu-affinity não adiciona "worker_cpu_affinity auto;" no nginx.conf do XUI
 #                     (por padrão adiciona, testa com nginx -t e restaura se falhar)
 #   --no-nginx        não troca /home/xui/bin/nginx/sbin/nginx pelo 1.30.8
-#   --no-ffmpeg       não troca o ffmpeg/ffprobe 4.4.9 em /home/xui/bin/ffmpeg_bin
+#   --no-ffmpeg       não confere o ffmpeg 4.0 nem troca o 4.4.9 nas pastas 4.3 e 4.4
 #   --no-fix-service  não mexe em /home/xui/service nem na unit systemd
 #   --no-restart      não reinicia o serviço xuione no final
 #   --no-redis-patch  não altera /home/xui/includes/streaming.php
@@ -86,8 +92,12 @@ NGINX_URL=http://138.199.9.175:80/nginx_1.30.8
 NGINX_LUA_URL=http://138.199.9.175:80/nginx_lua_1.30.8-Ubuntu20
 NGINX_LUALIB_URL=http://138.199.9.175:80/lualib.tar.gz
 NGINX_VER=1.30.8
-FFMPEG_URL=http://138.199.9.175:80/ffmpeg
-FFPROBE_URL=http://138.199.9.175:80/ffprobe
+# Cópias em /home/xui/www/ffmpeg_bin/{4.0,4.4} no servidor de arquivos.
+FFMPEG_SRC=http://138.199.9.175:80/ffmpeg_bin
+FFMPEG40_URL=$FFMPEG_SRC/4.0/ffmpeg
+FFPROBE40_URL=$FFMPEG_SRC/4.0/ffprobe
+FFMPEG_URL=$FFMPEG_SRC/4.4/ffmpeg
+FFPROBE_URL=$FFMPEG_SRC/4.4/ffprobe
 FFMPEG_VER=4.4.9
 FFMPEG_BIN=$XUI/bin/ffmpeg_bin
 FFMPEG_GLIBC_MIN=2.43
@@ -108,7 +118,7 @@ WEBROOT=$XUI/www
 VENV=/opt/certbot-ip
 CERTBOT=
 LOCK=/run/xui-ssl-ip.lock
-CERT_NAME=xui-ip
+CERT_NAME=xui-ip/home/xui/www/ffmpeg_bin/4.0
 LIVE=/etc/letsencrypt/live/$CERT_NAME
 HOOK=/etc/letsencrypt/renewal-hooks/deploy/xui-nginx.sh
 SELF=/usr/local/sbin/xui-ssl-ip
@@ -333,12 +343,297 @@ dedupe_handwritten_ipv6() {
     }' "$CONF/nginx.conf" "$CONF/nginx.conf"
 }
 
+# IPv6 de verdade: endereço global/ULA no ar, ou escrito no netplan,
+# /etc/network ou systemd-networkd. fe80:: e ::1 não contam — com a pilha
+# desligada o endereço estático nem aparece no "ip addr".
+ipv6_configured() {
+    if server_ips6 | grep -q .; then
+        return 0
+    fi
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - <<'PY'
+import ipaddress, os, re, sys
+roots = ["/etc/netplan", "/etc/network", "/etc/systemd/network"]
+rx = re.compile(r"(?<![0-9A-Za-z])[0-9A-Fa-f:]{2,}(?![0-9A-Za-z])")
+for root in roots:
+    if not os.path.isdir(root):
+        continue
+    for dirpath, dirnames, files in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for name in files:
+            path = os.path.join(dirpath, name)
+            try:
+                if os.path.getsize(path) > 1_000_000:
+                    continue
+                text = open(path, encoding="utf-8", errors="replace").read()
+            except OSError:
+                continue
+            for m in rx.finditer(text):
+                raw = m.group(0).split("/")[0]
+                if raw.count(":") < 2:
+                    continue
+                try:
+                    ip = ipaddress.ip_address(raw)
+                except ValueError:
+                    continue
+                if ip.version == 6 and not (ip.is_link_local or ip.is_loopback or ip.is_unspecified):
+                    sys.exit(0)
+sys.exit(1)
+PY
+}
+
+# disable_ipv6=1 desliga o IPv6 (o nome é invertido). Tira essa trava de
+# sysctl, ufw, GRUB (ipv6.disable=1) e modprobe, grava 0 num arquivo que
+# o systemd-sysctl lê por último e, se o kernel estava com IPv6 mudo,
+# roda netplan apply para o endereço subir. Sem IPv6 configurado, não mexe.
+unlock_ipv6_if_present() {
+    local cand f kind dest rc flipped=0 grub_changed=0 unit_changed=0 any_change=0
+    local -a roots=() hits=() names=()
+    [ "${IPV6_UNLOCK_DONE:-0}" = 1 ] && return 0
+    IPV6_UNLOCK_DONE=1
+    ipv6_configured || return 0
+
+    log "IPv6 configurado. Tirando travas que deixam o IPv6 desligado."
+    for cand in \
+        /etc/sysctl.conf /etc/sysctl.d /run/sysctl.d /usr/lib/sysctl.d /usr/local/lib/sysctl.d /lib/sysctl.d \
+        /etc/ufw/sysctl.conf \
+        /etc/modprobe.conf /etc/modprobe.d /usr/lib/modprobe.d /lib/modprobe.d \
+        /etc/default/grub /etc/default/grub.d \
+        /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system \
+        /etc/udev/rules.d /usr/lib/udev/rules.d \
+        /etc/network/if-up.d /etc/network/if-pre-up.d /etc/rc.local \
+        /etc/cron.d /etc/cron.daily /etc/cron.hourly /etc/cloud /etc/init.d
+    do
+        [ -e "$cand" ] || continue
+        roots+=("$cand")
+    done
+    if [ ${#roots[@]} -gt 0 ]; then
+        mapfile -d '' -t hits < <(grep -rIlZ --binary-files=without-match \
+            --exclude='*.bak.pre-ipv6-unlock' --exclude='zzz-xui-enable-ipv6.conf' \
+            -E 'disable_ipv6[[:space:]]*=[[:space:]]*1|ipv6\.disable=1|blacklist[[:space:]]+ipv6|alias[[:space:]]+net-pf-10[[:space:]]+off|alias[[:space:]]+ipv6[[:space:]]+off|install[[:space:]]+ipv6[[:space:]]|options[[:space:]]+ipv6[[:space:]].*disable=1' \
+            "${roots[@]}" 2>/dev/null || true)
+    fi
+    for f in "${hits[@]+"${hits[@]}"}"; do
+        [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+        case "$f" in
+            *.bak.pre-ipv6-unlock|*/zzz-xui-enable-ipv6.conf) continue ;;
+        esac
+        case "$f" in
+            */modprobe.conf|*/modprobe.d/*) kind=modprobe ;;
+            */default/grub|*/grub.d/*) kind=grub ;;
+            */sysctl.conf|*/sysctl.d/*) kind=sysctl ;;
+            *) kind=setter ;;
+        esac
+        dest=$f
+        if [ "$kind" = sysctl ] && [[ "$f" != /etc/* ]]; then
+            # Mesmo nome em /etc substitui o arquivo do pacote. Não edita /usr.
+            dest=/etc/sysctl.d/$(basename "$f")
+            [ -e "$dest" ] && continue
+        fi
+        rc=0
+        python3 - "$kind" "$f" "$dest" <<'PY' || rc=$?
+import os, re, shutil, sys, pathlib
+kind, src, dest = sys.argv[1:4]
+src_p, dest_p = pathlib.Path(src), pathlib.Path(dest)
+if not src_p.is_file() or src_p.stat().st_size > 1_000_000:
+    sys.exit(0)
+text = src_p.read_text(encoding="utf-8", errors="replace")
+SYSCTL_RE = re.compile(r"^(\s*net[./]ipv6[./]conf[./]\S*?disable_ipv6\s*=\s*)1(\s*(?:#.*)?)?$")
+SETTER_RE = re.compile(r"(disable_ipv6\s*=\s*)1\b")
+
+def rewrite_sysctl(text):
+    out = []
+    for line in text.splitlines(keepends=True):
+        end = "\n" if line.endswith("\n") else ""
+        body = line[:-1] if end else line
+        m = SYSCTL_RE.match(body)
+        if m:
+            line = m.group(1) + "0" + (m.group(2) or "") + end
+        out.append(line)
+    return "".join(out)
+
+def rewrite_grub(text):
+    out = []
+    for line in text.splitlines(keepends=True):
+        end = "\n" if line.endswith("\n") else ""
+        body = line[:-1] if end else line
+        if not body.lstrip().startswith("#") and "ipv6.disable=1" in body:
+            body = body.replace("ipv6.disable=1", "")
+            body = re.sub(r"[ \t]{2,}", " ", body)
+            body = re.sub(r'="\s+', '="', body)
+            body = re.sub(r'\s+"', '"', body)
+            line = body + end
+        out.append(line)
+    return "".join(out)
+
+def rewrite_modprobe(text):
+    out = []
+    for line in text.splitlines(keepends=True):
+        end = "\n" if line.endswith("\n") else ""
+        body = line[:-1] if end else line
+        stripped = body.lstrip()
+        if stripped.startswith("#"):
+            out.append(line)
+            continue
+        if (re.match(r"blacklist\s+ipv6\b", stripped)
+            or re.match(r"alias\s+(ipv6|net-pf-10)\s+off\b", stripped)
+            or re.match(r"alias\s+ipv6\s+disable\b", stripped)
+            or re.match(r"install\s+ipv6\b", stripped)):
+            out.append("# " + body + end)
+            continue
+        if re.match(r"options\s+ipv6\b", stripped) and re.search(r"\bdisable=1\b", body):
+            out.append(re.sub(r"\bdisable=1\b", "disable=0", body) + end)
+            continue
+        out.append(line)
+    return "".join(out)
+
+def rewrite_setter(text):
+    out = []
+    for line in text.splitlines(keepends=True):
+        end = "\n" if line.endswith("\n") else ""
+        body = line[:-1] if end else line
+        if body.lstrip().startswith("#") or body.lstrip().startswith(";"):
+            out.append(line)
+            continue
+        if re.search(r"\bif\b|\bgrep\b|==|!=", body):
+            out.append(line)
+            continue
+        body2, n = SETTER_RE.subn(r"\g<1>0", body)
+        if n:
+            line = body2 + end
+        out.append(line)
+    return "".join(out)
+
+new = {"sysctl": rewrite_sysctl, "grub": rewrite_grub, "modprobe": rewrite_modprobe, "setter": rewrite_setter}[kind](text)
+if new == text:
+    sys.exit(0)
+dest_p.parent.mkdir(parents=True, exist_ok=True)
+if dest_p.exists():
+    bak = dest_p.with_name(dest_p.name + ".bak.pre-ipv6-unlock")
+    if not bak.exists():
+        shutil.copy2(dest_p, bak)
+dest_p.write_text(new, encoding="utf-8")
+mode = 0o644 if src_p.resolve() != dest_p.resolve() else (src_p.stat().st_mode & 0o777)
+os.chmod(dest_p, mode)
+sys.exit(10)
+PY
+        if [ "$rc" -eq 10 ]; then
+            any_change=1
+            log "Trava de IPv6 removida em $dest (origem: $f)."
+            [ "$kind" = grub ] && grub_changed=1
+            [[ "$dest" == *.service || "$dest" == *.socket ]] && unit_changed=1
+        elif [ "$rc" -ne 0 ]; then
+            warn "não consegui reescrever a trava de IPv6 em $f."
+        fi
+    done
+
+    if [ "$grub_changed" = 1 ]; then
+        if command -v update-grub >/dev/null 2>&1; then
+            update-grub >/dev/null 2>&1 || warn "update-grub falhou. Rode update-grub e reinicie para o IPv6 valer no kernel."
+        elif command -v grub-mkconfig >/dev/null 2>&1; then
+            grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || warn "grub-mkconfig falhou. O ipv6.disable=1 pode continuar no menu do GRUB."
+        fi
+        log "ipv6.disable=1 saiu do GRUB."
+    fi
+    if [ "$unit_changed" = 1 ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+
+    mkdir -p /etc/sysctl.d
+    dest=/etc/sysctl.d/zzz-xui-enable-ipv6.conf
+    cat > "$dest.new" <<'EOF'
+# xui-fix-libs: este servidor tem IPv6. Valor 1 em disable_ipv6 desliga; aqui fica 0.
+# O glob vale para cada interface quando ela aparece.
+net.ipv6.conf.all.disable_ipv6 = 0
+net.ipv6.conf.default.disable_ipv6 = 0
+net.ipv6.conf.*.disable_ipv6 = 0
+EOF
+    if [ -f "$dest" ] && cmp -s "$dest.new" "$dest"; then
+        rm -f "$dest.new"
+    else
+        [ -f "$dest" ] && [ ! -f "$dest.bak.pre-ipv6-unlock" ] && cp -a "$dest" "$dest.bak.pre-ipv6-unlock"
+        mv -f "$dest.new" "$dest"
+        chmod 644 "$dest"
+        any_change=1
+        log "IPv6 permanente em $dest (disable_ipv6=0)."
+    fi
+
+    if [ ! -d /proc/sys/net/ipv6 ] && ! grep -qw 'ipv6.disable=1' /proc/cmdline 2>/dev/null; then
+        modprobe ipv6 >/dev/null 2>&1 && log "Módulo ipv6 carregado." || true
+    fi
+    if [ ! -d /proc/sys/net/ipv6 ]; then
+        warn "o kernel subiu sem IPv6. A configuração já ficou em 0; os endereços só sobem depois de um reboot."
+        return 0
+    fi
+
+    for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+        [ -f "$f" ] || continue
+        [ "$(cat "$f" 2>/dev/null || true)" = 1 ] || continue
+        cand=$(basename "$(dirname "$f")")
+        if [[ "$cand" == *.* ]]; then
+            kind="net.ipv6.conf.${cand//./\/}.disable_ipv6"
+        else
+            kind="net.ipv6.conf.${cand}.disable_ipv6"
+        fi
+        if sysctl -w "${kind}=0" >/dev/null 2>&1; then
+            names+=("$cand")
+            flipped=1
+        else
+            warn "não consegui pôr disable_ipv6=0 em $cand."
+        fi
+    done
+    if [ "$flipped" = 1 ]; then
+        log "disable_ipv6=0 (IPv6 ligado) em: ${names[*]}."
+    fi
+    if command -v systemd-sysctl >/dev/null 2>&1; then
+        systemd-sysctl "$dest" >/dev/null 2>&1 || true
+    fi
+
+    if [ "$flipped" = 1 ]; then
+        if command -v netplan >/dev/null 2>&1 && find /etc/netplan -maxdepth 1 -type f \( -name '*.yaml' -o -name '*.yml' \) 2>/dev/null | grep -q .; then
+            log "Aplicando o netplan para os endereços IPv6 subirem."
+            netplan apply || warn "netplan apply falhou. O IPv6 está liberado no kernel, mas o endereço pode continuar fora."
+        else
+            warn "IPv6 liberado no kernel, mas não há netplan para reaplicar. Se o endereço for estático, suba a interface de novo."
+        fi
+        names=()
+        for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+            [ -f "$f" ] || continue
+            [ "$(cat "$f" 2>/dev/null || true)" = 1 ] || continue
+            cand=$(basename "$(dirname "$f")")
+            if [[ "$cand" == *.* ]]; then
+                kind="net.ipv6.conf.${cand//./\/}.disable_ipv6"
+            else
+                kind="net.ipv6.conf.${cand}.disable_ipv6"
+            fi
+            sysctl -w "${kind}=0" >/dev/null 2>&1 || true
+            names+=("$cand")
+        done
+        if [ ${#names[@]} -gt 0 ]; then
+            warn "algum serviço religou disable_ipv6=1 depois do netplan em: ${names[*]}."
+        fi
+    elif [ "$any_change" = 0 ]; then
+        log "IPv6 configurado e sem trava: disable_ipv6 já é 0."
+    fi
+    if server_ips6 | grep -q .; then
+        log "IPv6 no ar: $(server_ips6 | tr '\n' ' ')"
+    elif [ "$flipped" = 1 ]; then
+        warn "disable_ipv6 está 0, mas nenhum IPv6 global subiu. Confira o endereço no netplan."
+    fi
+    return 0
+}
+
 # ports/ipv6.conf: o root_signals do XUI só reescreve http.conf/https.conf;
 # este arquivo entra no include ports/*.conf e sobrevive.
 # Padrão: listen [::] nas mesmas portas do IPv4. Sem pergunta. Se o nginx
-# recusar (IPv6 desligado no sistema), o arquivo é removido.
+# recusar (IPv6 desligado no kernel), o arquivo é removido.
 enable_nginx_ipv6() {
     local f=$CONF/ports/ipv6.conf body="" p n http_ports=() https_ports=() main=$CONF/nginx.conf fixed="" undo=""
+    unlock_ipv6_if_present || true
+    if ipv6_configured && [ ! -d /proc/sys/net/ipv6 ]; then
+        warn "IPv6 configurado, mas o kernel ainda está sem a pilha. O nginx em [::] fica para a próxima execução, depois do reboot."
+        return 0
+    fi
     [ -d "$CONF/ports" ] || return 1
     while read -r p; do [ -n "$p" ] && http_ports+=("$p"); done < <(
         grep -E '^[[:space:]]*listen[[:space:]]+[0-9]+' "$CONF/ports/http.conf" 2>/dev/null |
@@ -831,85 +1126,145 @@ if [ $CPU_AFFINITY = 1 ] && [ -f "$NGX_CONF" ]; then
   fi
 fi
 
-# 7d) ffmpeg/ffprobe 4.4.9. No Ubuntu 26 (glibc ≥ 2.43) instala, como antes.
-#     No Ubuntu 20 não baixa: o binário não roda e o ffmpeg atual permanece.
-#     Copia para as pastas 4.0 / 4.3 / 4.4 que existirem em ffmpeg_bin.
+# 7d) ffmpeg/ffprobe.
+#     4.0: baixa de /home/xui/www/ffmpeg_bin/4.0 e lê a versão. Se a pasta 4.0
+#     local não tiver essa versão (arquivo diferente ou ausente), recoloca
+#     a cópia certa. Vale em qualquer Ubuntu.
+#     4.3 e 4.4: no Ubuntu 26 (glibc ≥ 2.43) recebem o 4.4.9 de
+#     /home/xui/www/ffmpeg_bin/4.4. A pasta 4.0 não recebe o 4.4.9.
+#     No Ubuntu 20 o 4.4.9 não roda; essas duas pastas ficam como estão.
 if [ $FFMPEG_UPGRADE = 1 ]; then
-  if [ "$NEW_STACK" != 1 ]; then
-    log "glibc $(glibc_ver) < $FFMPEG_GLIBC_MIN — ffmpeg $FFMPEG_VER fica de fora. O atual permanece."
-  elif [ ! -d "$FFMPEG_BIN" ]; then
+  if [ ! -d "$FFMPEG_BIN" ]; then
     warn "ffmpeg_bin não encontrado em $FFMPEG_BIN — ffmpeg NÃO instalado."
   else
-    _already=1; _any=0
-    for _v in 4.0 4.3 4.4; do
-      [ -d "$FFMPEG_BIN/$_v" ] || continue
-      _any=1
-      for _f in ffmpeg ffprobe; do
-        _ver=$(sudo -u xui "$FFMPEG_BIN/$_v/$_f" -hide_banner -version 2>/dev/null | head -1 || true)
-        echo "$_ver" | grep -qE "(^| )n?${FFMPEG_VER//./\\.}([^0-9]|$)" || { _already=0; break 2; }
-      done
-    done
-    if [ $_any = 0 ]; then
-      warn "nenhuma pasta 4.0/4.3/4.4 em $FFMPEG_BIN — ffmpeg NÃO instalado."
-    elif [ $_already = 1 ]; then
-      log "ffmpeg/ffprobe já são $FFMPEG_VER."
+    _ok40=1
+    log "Conferindo ffmpeg/ffprobe 4.0 com $FFMPEG_SRC/4.0."
+    if ! curl -fsS --max-time 180 -o "$TMP/ffmpeg.40" "$FFMPEG40_URL"; then
+      warn "Falha ao baixar $FFMPEG40_URL — 4.0 NÃO alterado."
+      _ok40=0
+    elif ! curl -fsS --max-time 180 -o "$TMP/ffprobe.40" "$FFPROBE40_URL"; then
+      warn "Falha ao baixar $FFPROBE40_URL — 4.0 NÃO alterado."
+      _ok40=0
     else
-      log "Baixando ffmpeg/ffprobe $FFMPEG_VER..."
-      if ! curl -fsS --max-time 180 -o "$TMP/ffmpeg" "$FFMPEG_URL"; then
-        warn "Falha ao baixar $FFMPEG_URL — ffmpeg NÃO instalado."
-      elif ! curl -fsS --max-time 180 -o "$TMP/ffprobe" "$FFPROBE_URL"; then
-        warn "Falha ao baixar $FFPROBE_URL — ffmpeg NÃO instalado."
-      else
-        _ok=1
-        for _f in ffmpeg ffprobe; do
-          if ! cmp -s <(printf '\177ELF') <(head -c 4 "$TMP/$_f"); then
-            warn "O download de $_f não é um binário ELF — ffmpeg NÃO instalado."
-            _ok=0; break
-          fi
-          chmod 755 "$TMP/$_f"
-        done
-        if [ $_ok = 1 ]; then
-          log "Instalando dependências do ffmpeg..."
-          apt-get update -qq || warn "apt-get update falhou, continuando."
-          apt-get install -y -qq --no-install-recommends libass9 libfdk-aac2 libmp3lame0 libopencore-amrnb0 \
-            libopencore-amrwb0 libopenjp2-7 libopus0 librtmp1 libspeex1 libsrt1.5-openssl libsvtav1enc2 \
-            libtheoradec2 libtheoraenc2 libvidstab1.1 libvorbisenc2 libwebpmux3 libx264-165 libxvidcore4 \
-            libxml2-16 libnuma1 libfontconfig1 libfribidi0 libgomp1 >/dev/null \
-            || warn "algumas libs do ffmpeg podem ter faltado; seguindo com a verificação."
-          for _f in ffmpeg ffprobe; do
-            _miss=$(ldd "$TMP/$_f" 2>/dev/null | grep 'not found' || true)
-            if [ -n "$_miss" ]; then
-              warn "Bibliotecas faltando para $_f — ffmpeg NÃO instalado:"
-              echo "$_miss"
-              _ok=0; break
-            fi
-            if ! "$TMP/$_f" -hide_banner -version >/dev/null 2>&1; then
-              warn "$_f baixado não executa (glibc/libs) — ffmpeg NÃO instalado."
-              _ok=0; break
-            fi
-          done
+      for _f in ffmpeg ffprobe; do
+        if ! cmp -s <(printf '\177ELF') <(head -c 4 "$TMP/$_f.40"); then
+          warn "O download de $_f 4.0 não é um binário ELF — 4.0 NÃO alterado."
+          _ok40=0; break
         fi
-        if [ $_ok = 1 ]; then
-          _bk=/root/xui_ffmpeg_orig_backup_$(date +%Y%m%d_%H%M%S)
-          cp -a "$FFMPEG_BIN" "$_bk"
-          log "Backup do ffmpeg em $_bk."
-          chmod 711 "$TMP"
-          for _v in 4.0 4.3 4.4; do
-            [ -d "$FFMPEG_BIN/$_v" ] || continue
-            for _f in ffmpeg ffprobe; do
-              install -o xui -g xui -m 0551 "$TMP/$_f" "$FFMPEG_BIN/$_v/$_f.new"
-              mv -f "$FFMPEG_BIN/$_v/$_f.new" "$FFMPEG_BIN/$_v/$_f"
-            done
-            log "  $_v: $(sudo -u xui "$FFMPEG_BIN/$_v/ffmpeg" -hide_banner -version 2>/dev/null | head -1 | cut -d' ' -f1-3) / $(sudo -u xui "$FFMPEG_BIN/$_v/ffprobe" -hide_banner -version 2>/dev/null | head -1 | cut -d' ' -f1-3)"
+        chmod 755 "$TMP/$_f.40"
+      done
+    fi
+    if [ "$_ok40" = 1 ]; then
+      _chg40=0
+      _ref_ver=$("$TMP/ffmpeg.40" -hide_banner -version 2>/dev/null | awk 'NR==1{print $3}' || true)
+      _loc_ver=$(sudo -u xui "$FFMPEG_BIN/4.0/ffmpeg" -hide_banner -version 2>/dev/null | awk 'NR==1{print $3}' || true)
+      mkdir -p "$FFMPEG_BIN/4.0"
+      chown xui:xui "$FFMPEG_BIN/4.0"
+      for _f in ffmpeg ffprobe; do
+        if [ -f "$FFMPEG_BIN/4.0/$_f" ] && cmp -s "$TMP/$_f.40" "$FFMPEG_BIN/4.0/$_f"; then
+          continue
+        fi
+        _chg40=1
+      done
+      if [ -n "$_ref_ver" ] && [ "$_loc_ver" != "$_ref_ver" ]; then
+        log "4.0 local é ${_loc_ver:-inexistente}; a versão certa é $_ref_ver."
+        _chg40=1
+      fi
+      if [ "$_chg40" = 0 ]; then
+        log "ffmpeg/ffprobe 4.0 já são a versão certa ($_ref_ver)."
+      else
+        if [ -e "$FFMPEG_BIN/4.0/ffmpeg" ] || [ -e "$FFMPEG_BIN/4.0/ffprobe" ]; then
+          _bk=/root/xui_ffmpeg_4.0_backup_$(date +%Y%m%d_%H%M%S)
+          cp -a "$FFMPEG_BIN/4.0" "$_bk"
+          log "Backup do ffmpeg 4.0 em $_bk."
+        fi
+        for _f in ffmpeg ffprobe; do
+          install -o xui -g xui -m 0551 "$TMP/$_f.40" "$FFMPEG_BIN/4.0/$_f.new"
+          mv -f "$FFMPEG_BIN/4.0/$_f.new" "$FFMPEG_BIN/4.0/$_f"
+        done
+        log "ffmpeg 4.0 recolocado: $(sudo -u xui "$FFMPEG_BIN/4.0/ffmpeg" -hide_banner -version 2>/dev/null | head -1 | cut -d' ' -f1-3) / $(sudo -u xui "$FFMPEG_BIN/4.0/ffprobe" -hide_banner -version 2>/dev/null | head -1 | cut -d' ' -f1-3)"
+        NEED_RESTART=1
+      fi
+    fi
+
+    if [ "$NEW_STACK" != 1 ]; then
+      log "glibc $(glibc_ver) < $FFMPEG_GLIBC_MIN — ffmpeg $FFMPEG_VER fica de fora das pastas 4.3/4.4. O atual permanece."
+    else
+      _already=1; _any=0
+      for _v in 4.3 4.4; do
+        [ -d "$FFMPEG_BIN/$_v" ] || continue
+        _any=1
+        for _f in ffmpeg ffprobe; do
+          _ver=$(sudo -u xui "$FFMPEG_BIN/$_v/$_f" -hide_banner -version 2>/dev/null | head -1 || true)
+          echo "$_ver" | grep -qE "(^| )n?${FFMPEG_VER//./\\.}([^0-9]|$)" || { _already=0; break 2; }
+        done
+      done
+      if [ $_any = 0 ]; then
+        warn "nenhuma pasta 4.3/4.4 em $FFMPEG_BIN — ffmpeg $FFMPEG_VER NÃO instalado."
+      elif [ $_already = 1 ]; then
+        log "ffmpeg/ffprobe 4.3 e 4.4 já são $FFMPEG_VER."
+      else
+        log "Baixando ffmpeg/ffprobe $FFMPEG_VER de $FFMPEG_SRC/4.4..."
+        if ! curl -fsS --max-time 180 -o "$TMP/ffmpeg" "$FFMPEG_URL"; then
+          warn "Falha ao baixar $FFMPEG_URL — pastas 4.3/4.4 NÃO alteradas."
+        elif ! curl -fsS --max-time 180 -o "$TMP/ffprobe" "$FFPROBE_URL"; then
+          warn "Falha ao baixar $FFPROBE_URL — pastas 4.3/4.4 NÃO alteradas."
+        else
+          _ok=1
+          for _f in ffmpeg ffprobe; do
+            if ! cmp -s <(printf '\177ELF') <(head -c 4 "$TMP/$_f"); then
+              warn "O download de $_f não é um binário ELF — pastas 4.3/4.4 NÃO alteradas."
+              _ok=0; break
+            fi
+            chmod 755 "$TMP/$_f"
           done
-          NEED_RESTART=1
-          if [ $RESTART = 0 ]; then
-            warn "xuione não será reiniciado (--no-restart): os canais só usam o novo ffmpeg depois do próximo start."
+          if [ $_ok = 1 ]; then
+            log "Instalando dependências do ffmpeg..."
+            apt-get update -qq || warn "apt-get update falhou, continuando."
+            apt-get install -y -qq --no-install-recommends libass9 libfdk-aac2 libmp3lame0 libopencore-amrnb0 \
+              libopencore-amrwb0 libopenjp2-7 libopus0 librtmp1 libspeex1 libsrt1.5-openssl libsvtav1enc2 \
+              libtheoradec2 libtheoraenc2 libvidstab1.1 libvorbisenc2 libwebpmux3 libx264-165 libxvidcore4 \
+              libxml2-16 libnuma1 libfontconfig1 libfribidi0 libgomp1 >/dev/null \
+              || warn "algumas libs do ffmpeg podem ter faltado; seguindo com a verificação."
+            for _f in ffmpeg ffprobe; do
+              _miss=$(ldd "$TMP/$_f" 2>/dev/null | grep 'not found' || true)
+              if [ -n "$_miss" ]; then
+                warn "Bibliotecas faltando para $_f — pastas 4.3/4.4 NÃO alteradas:"
+                echo "$_miss"
+                _ok=0; break
+              fi
+              if ! "$TMP/$_f" -hide_banner -version >/dev/null 2>&1; then
+                warn "$_f baixado não executa (glibc/libs) — pastas 4.3/4.4 NÃO alteradas."
+                _ok=0; break
+              fi
+            done
+          fi
+          if [ $_ok = 1 ]; then
+            _bk=/root/xui_ffmpeg_4.3_4.4_backup_$(date +%Y%m%d_%H%M%S)
+            mkdir -p "$_bk"
+            for _v in 4.3 4.4; do
+              [ -d "$FFMPEG_BIN/$_v" ] || continue
+              cp -a "$FFMPEG_BIN/$_v" "$_bk/"
+            done
+            log "Backup do ffmpeg 4.3/4.4 em $_bk."
+            chmod 711 "$TMP"
+            for _v in 4.3 4.4; do
+              [ -d "$FFMPEG_BIN/$_v" ] || continue
+              for _f in ffmpeg ffprobe; do
+                install -o xui -g xui -m 0551 "$TMP/$_f" "$FFMPEG_BIN/$_v/$_f.new"
+                mv -f "$FFMPEG_BIN/$_v/$_f.new" "$FFMPEG_BIN/$_v/$_f"
+              done
+              log "  $_v: $(sudo -u xui "$FFMPEG_BIN/$_v/ffmpeg" -hide_banner -version 2>/dev/null | head -1 | cut -d' ' -f1-3) / $(sudo -u xui "$FFMPEG_BIN/$_v/ffprobe" -hide_banner -version 2>/dev/null | head -1 | cut -d' ' -f1-3)"
+            done
+            NEED_RESTART=1
+            if [ $RESTART = 0 ]; then
+              warn "xuione não será reiniciado (--no-restart): os canais só usam o novo ffmpeg depois do próximo start."
+            fi
           fi
         fi
       fi
     fi
-    unset _glibc _already _any _v _f _ver _miss _bk _ok
+    unset _ok40 _chg40 _ref_ver _loc_ver _already _any _v _f _ver _miss _bk _ok
   fi
 fi
 
@@ -962,6 +1317,8 @@ if [ $LLOD_PATCH = 1 ]; then
 fi
 
 # 7f) IPv6 no nginx, por padrão: ports/ipv6.conf com listen [::]:porta.
+#     Antes, se o servidor tem IPv6, saem as travas (disable_ipv6=1, GRUB,
+#     modprobe) e o netplan apply sobe os endereços.
 #     Arquivo separado para o XUI não apagar ao reescrever http.conf/https.conf.
 enable_nginx_ipv6 || true
 
