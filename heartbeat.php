@@ -3,7 +3,7 @@
 // > /home/xui/www/heartbeat.php; nano /home/xui/www/heartbeat.php
 // Requer PHP 7.4+ (proc_open com array) e iputils-ping. Sem shell: cada ping é filho direto do PHP,
 // com PID real, saída descartada e kill garantido — nada fica rodando depois da resposta.
-const HEARTBEAT_PROTOCOL_VERSION = '4.2';
+const HEARTBEAT_PROTOCOL_VERSION = '4.3';
 
 // Tetos de proteção: sem eles, um pedido com o segredo vira fork bomb e usa o servidor como refletor de ICMP.
 const HB_MAX_BODY_BYTES = 65536;
